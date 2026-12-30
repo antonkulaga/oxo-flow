@@ -1,0 +1,1574 @@
+From 37fabe6f56823230af0f0052ca0692436d2b054e Mon Sep 17 00:00:00 2001
+From: Anton Kulaga <842436+antonkulaga@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:52:07 +0100
+Subject: [PATCH] feat(when): add json_value(path, field) to read one number of
+ a JSON report
+
+Reads the number at a JSON Pointer (without its leading slash) in a `when`
+condition, with the file handling and plan-time deferral of
+`regex_extract`. Malformed calls are W048 and fail at plan time.
+
+The names of the runtime readers now have one definition, from which the
+detectors, the E018 vocabulary and the web admission check derive.
+
+Fixes #1882
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/commands/run/preflight.rs             |   2 +-
+ .../oxo-flow-cli/src/commands/run/repair.rs   |   2 +-
+ .../oxo-flow-cli/src/commands/run_cluster.rs  |   2 +-
+ .../oxo-flow-core/src/backend/driver/mod.rs   |   2 +-
+ crates/oxo-flow-core/src/config/mod.rs        |   2 +-
+ crates/oxo-flow-core/src/config_impact.rs     |   2 +-
+ crates/oxo-flow-core/src/executor/process.rs  | 229 +++++++++++-------
+ crates/oxo-flow-core/src/executor/tests.rs    | 180 ++++++++++++++
+ .../src/format/placeholders/config_refs.rs    | 160 +++++++-----
+ crates/oxo-flow-core/src/format/tests.rs      |  67 +++++
+ .../src/domains/execution/handlers.rs         |  14 +-
+ docs/guide/i18n/state.json                    |  28 +--
+ docs/guide/src-zh/commands/dry-run.md         |   4 +-
+ docs/guide/src-zh/commands/run.md             |   4 +-
+ docs/guide/src-zh/commands/validate.md        |   2 +-
+ docs/guide/src-zh/how-to/conditional-rules.md |   7 +-
+ docs/guide/src-zh/reference/glossary.md       |   3 +-
+ docs/guide/src-zh/reference/web-api.md        |   2 +-
+ .../guide/src-zh/reference/workflow-format.md |  14 +-
+ docs/guide/src/commands/dry-run.md            |   4 +-
+ docs/guide/src/commands/run.md                |   6 +-
+ docs/guide/src/commands/validate.md           |   4 +-
+ docs/guide/src/how-to/conditional-rules.md    |  11 +-
+ docs/guide/src/reference/glossary.md          |   3 +-
+ docs/guide/src/reference/web-api.md           |   3 +-
+ docs/guide/src/reference/workflow-format.md   |  30 ++-
+ tests/wildcard_when_runtime.rs                | 116 +++++++++
+ 27 files changed, 693 insertions(+), 210 deletions(-)
+
+diff --git a/crates/oxo-flow-cli/src/commands/run/preflight.rs b/crates/oxo-flow-cli/src/commands/run/preflight.rs
+index 6785eee9..9efdcc43 100644
+--- a/crates/oxo-flow-cli/src/commands/run/preflight.rs
++++ b/crates/oxo-flow-cli/src/commands/run/preflight.rs
+@@ -39,7 +39,7 @@ pub(crate) fn build_dag_and_targets(
+     module: &[String],
+ ) -> Result<(WorkflowDag, Vec<String>)> {
+     // Plan-time gate: undefined `{config.*}` references (E005), invalid
+-    // `when` conditions (E018/W030) fail here before anything runs; the
++    // `when` conditions (E018/W030/W048) fail here before anything runs; the
+     // header names the class of problem found. Shared with web admission.
+     if let Some(gate) = oxo_flow_core::format::plan_gate_error_message(config) {
+         anyhow::bail!("{gate}");
+diff --git a/crates/oxo-flow-cli/src/commands/run/repair.rs b/crates/oxo-flow-cli/src/commands/run/repair.rs
+index 77be86e2..942ffdf5 100644
+--- a/crates/oxo-flow-cli/src/commands/run/repair.rs
++++ b/crates/oxo-flow-cli/src/commands/run/repair.rs
+@@ -1233,7 +1233,7 @@ mod tests {
+         assert!(!admission_repair_enabled(&gate, false, false, false));
+         // --no-ai-recover always wins, even with recovery requested.
+         assert!(!admission_repair_enabled(&gate, true, true, true));
+-        // A non-type bail (E005/E018/W030 plan gate, unknown module, DAG
++        // A non-type bail (E005/E018/W030/W048 plan gate, unknown module, DAG
+         // build) is never routed through repair.
+         let e005 = format!(
+             "{}:\n  x",
+diff --git a/crates/oxo-flow-cli/src/commands/run_cluster.rs b/crates/oxo-flow-cli/src/commands/run_cluster.rs
+index 8cb3cbc8..22745cd5 100644
+--- a/crates/oxo-flow-cli/src/commands/run_cluster.rs
++++ b/crates/oxo-flow-cli/src/commands/run_cluster.rs
+@@ -2606,7 +2606,7 @@ pub(crate) async fn run_on_cluster(
+     );
+     // Dispatch-time `when` gate (issue #1627). `plan_submissions` prunes
+     // plan-time-false rules; runtime functions (`reads_count` / `wc_lines` /
+-    // `file_size` / `regex_extract`) defer at plan time and can only be
++    // `file_size` / `regex_extract` / `json_value`) defer at plan time and can only be
+     // decided after their producer's job has settled. Re-evaluate every
+     // ready rule here with the SAME shared evaluator the local executor
+     // uses — typed config + wildcard scope, run workdir, workflow base dir —
+diff --git a/crates/oxo-flow-core/src/backend/driver/mod.rs b/crates/oxo-flow-core/src/backend/driver/mod.rs
+index 2bd4df80..b534bd7e 100644
+--- a/crates/oxo-flow-core/src/backend/driver/mod.rs
++++ b/crates/oxo-flow-core/src/backend/driver/mod.rs
+@@ -219,7 +219,7 @@ pub enum WhenGateDecision {
+ /// shape.
+ ///
+ /// Async because the evaluation reads files for runtime functions
+-/// (`reads_count` / `wc_lines` / `file_size` / `regex_extract`) and the
++/// (`reads_count` / `wc_lines` / `file_size` / `regex_extract` / `json_value`) and the
+ /// caller may move that I/O onto the blocking pool.
+ pub type WhenGateHook<'a> = Box<
+     dyn FnMut(
+diff --git a/crates/oxo-flow-core/src/config/mod.rs b/crates/oxo-flow-core/src/config/mod.rs
+index 41f04ba7..f61b329e 100644
+--- a/crates/oxo-flow-core/src/config/mod.rs
++++ b/crates/oxo-flow-core/src/config/mod.rs
+@@ -1356,7 +1356,7 @@ impl WorkflowConfig {
+     /// scatter instances are evaluated against their own binding just like
+     /// the executor's runtime gate. `file_exists(...)` resolves against the
+     /// workflow root (issue #241). Runtime-reader paths (`reads_count` /
+-    /// `wc_lines` / `file_size` / `regex_extract`) require a run workdir to
++    /// `wc_lines` / `file_size` / `regex_extract` / `json_value`) require a run workdir to
+     /// resolve relative paths; without one they defer (matching
+     /// [`Self::when_condition_false_with_workdir`] with `None`) instead of
+     /// reading the process cwd. Rules with no `when` are never gated.
+diff --git a/crates/oxo-flow-core/src/config_impact.rs b/crates/oxo-flow-core/src/config_impact.rs
+index 09741a8a..95a150e3 100644
+--- a/crates/oxo-flow-core/src/config_impact.rs
++++ b/crates/oxo-flow-core/src/config_impact.rs
+@@ -1356,7 +1356,7 @@ pub fn detect_config_changes(
+ ///
+ /// `workdir` is the run's working directory: runtime file functions in
+ /// `when` strings (`reads_count` / `wc_lines` / `file_size` /
+-/// `regex_extract`) resolve their relative paths against it, so a
++/// `regex_extract`, `json_value`) resolve their relative paths against it, so a
+ /// *threshold* change (e.g.
+ /// `config.min_reads`) re-evaluates each instance's gate on the files the
+ /// previous run produced and flips/keeps the verdict like any other gate —
+diff --git a/crates/oxo-flow-core/src/executor/process.rs b/crates/oxo-flow-core/src/executor/process.rs
+index 788ff56a..2e797e3c 100644
+--- a/crates/oxo-flow-core/src/executor/process.rs
++++ b/crates/oxo-flow-core/src/executor/process.rs
+@@ -6626,29 +6626,42 @@ pub fn evaluate_condition_with_wildcards_and_base_dir_deferring(
+     evaluate_condition_inner(condition.trim(), &mut eval, false).into_bool()
+ }
+ 
+-/// Whether `condition` contains any runtime file atom (`file_exists`,
+-/// `reads_count`, `wc_lines`, `file_size`, `regex_extract`). Callers use
+-/// this to avoid expanding concrete pending outputs when no W047 warning
+-/// can possibly be produced (issue #1625 review performance).
+-pub(crate) fn condition_has_runtime_file_atom(condition: &str) -> bool {
+-    const RUNTIME_FNS: [&str; 5] = [
+-        "file_exists(",
+-        "reads_count(",
+-        "wc_lines(",
+-        "file_size(",
+-        "regex_extract(",
+-    ];
+-    RUNTIME_FNS.iter().any(|name| condition.contains(name))
++/// The runtime READERS of the `when` language: functions that read a number
++/// out of a file. The one definition of these names (issue #1882); the atom
++/// detectors, the operand swap, the E018 vocabulary and the web admission
++/// check all derive from it.
++const RUNTIME_READER_FNS: [&str; 5] = [
++    "reads_count",
++    "wc_lines",
++    "file_size",
++    "regex_extract",
++    "json_value",
++];
++
++/// Whether `name` is a function of the `when` language.
++pub(crate) fn is_condition_function(name: &str) -> bool {
++    matches!(name, "len" | "file_exists") || RUNTIME_READER_FNS.contains(&name)
++}
++
++/// Whether `condition` contains any runtime file atom: `file_exists` or a
++/// runtime reader. Callers use this to avoid expanding concrete pending
++/// outputs when no W047 warning can possibly be produced (issue #1625 review
++/// performance), and the web admission check to see whether an expansion
++/// would read the disk.
++#[must_use]
++pub fn condition_has_runtime_file_atom(condition: &str) -> bool {
++    condition.contains("file_exists(") || condition_has_runtime_reader_atom(condition)
+ }
+ 
+-/// Whether `condition` contains a runtime READER (`reads_count`,
+-/// `wc_lines`, `file_size`, `regex_extract`) — the only atoms affected by
++/// Whether `condition` contains a runtime READER — the only atoms affected by
+ /// pending outputs. `file_exists` is a decided plan-time atom and needs no
+ /// pending-output lookup.
+ pub(crate) fn condition_has_runtime_reader_atom(condition: &str) -> bool {
+-    const RUNTIME_READERS: [&str; 4] =
+-        ["reads_count(", "wc_lines(", "file_size(", "regex_extract("];
+-    RUNTIME_READERS.iter().any(|name| condition.contains(name))
++    RUNTIME_READER_FNS.iter().any(|name| {
++        condition
++            .match_indices(name)
++            .any(|(at, _)| condition[at + name.len()..].starts_with('('))
++    })
+ }
+ 
+ /// Test-only tri-state probe (issue #1717): returns `"yes"`, `"no"`, or
+@@ -7015,6 +7028,44 @@ impl<'a> ConditionEval<'a> {
+         });
+     }
+ 
++    /// Resolve the path argument of a runtime reader. A path that cannot be
++    /// read yet is recorded for W047 and returned as its deferred verdict.
++    fn resolve_reader_path(
++        &mut self,
++        raw_path: &str,
++        negated: bool,
++    ) -> std::result::Result<PathBuf, ConditionVerdict> {
++        resolve_runtime_path(
++            raw_path,
++            self.wildcard_values,
++            self.workdir,
++            self.pending_outputs,
++            self.plan_time,
++        )
++        .map_err(|deferral| {
++            if self.defer_missing_file_exists && (deferral.stale || !negated) {
++                if deferral.pending {
++                    self.record_deferred_pending_path(&deferral.path);
++                } else {
++                    self.record_deferred_path(&deferral.path);
++                }
++            }
++            deferral.verdict
++        })
++    }
++
++    /// Verdict of a malformed reader call. It defers at plan time (regardless
++    /// of a supplied workdir, issue #1669 third review) so the instance
++    /// survives to the fail-fast W030/W048 diagnostic instead of being
++    /// silently pruned by expansion, and fails closed at execution time.
++    fn malformed_call_verdict(&self) -> ConditionVerdict {
++        if self.plan_time || self.workdir.is_none() {
++            ConditionVerdict::Deferred
++        } else {
++            ConditionVerdict::No
++        }
++    }
++
+     fn record_deferred(&mut self, entry: DeferredRuntimePath) {
+         if let Some(existing) = self
+             .deferred_paths
+@@ -7140,27 +7191,17 @@ fn contains_placeholder_brace(text: &str) -> bool {
+     text.contains('{') || text.contains('}')
+ }
+ 
+-/// Recognized function-atom heads that may appear on either side of a
+-/// comparison (`2 == len({config.a})` swaps into `len({config.a}) == 2`).
+-const CONDITION_FUNCTION_HEADS: [&str; 6] = [
+-    "len(",
+-    "file_exists(",
+-    "regex_extract(",
+-    "reads_count(",
+-    "wc_lines(",
+-    "file_size(",
+-];
+-
+ /// Comparison operators recognized by the `when` evaluator, the per-instance
+ /// bakers, and the lint scanners. Longest-first so `>=` and `<=` are never
+ /// read as `>` / `<`; every matcher shares this one list so the evaluator,
+ /// the bakers, and the lints cannot drift apart.
+ pub(crate) const WHEN_COMPARISON_OPS: [&str; 6] = [">=", "<=", "==", "!=", ">", "<"];
+ 
++/// Whether `text` starts with a function atom, which may appear on either side
++/// of a comparison (`2 == len({config.a})` swaps into `len({config.a}) == 2`).
+ fn starts_with_condition_function(text: &str) -> bool {
+-    CONDITION_FUNCTION_HEADS
+-        .iter()
+-        .any(|head| text.starts_with(head))
++    text.split_once('(')
++        .is_some_and(|(name, _)| is_condition_function(name))
+ }
+ 
+ /// Mirror a comparison operator for an operand swap (`a > b` ⇔ `b < a`).
+@@ -7589,43 +7630,17 @@ fn evaluate_condition_inner(
+             }
+             _ => None,
+         };
+-        // Malformed calls defer at plan time (regardless of a supplied
+-        // workdir, issue #1669 third review) so the instance survives to
+-        // the fail-fast W030/validation diagnostic instead of being
+-        // silently pruned by expansion, and fail closed at execution time.
+-        let malformed_verdict = || {
+-            if eval.plan_time || eval.workdir.is_none() {
+-                ConditionVerdict::Deferred
+-            } else {
+-                ConditionVerdict::No
+-            }
+-        };
+         let Some((raw_path, pattern, group)) = parsed else {
+-            return malformed_verdict();
++            return eval.malformed_call_verdict();
+         };
+         // Compile FIRST — a malformed pattern fails before any file I/O.
+         let re = match regex::Regex::new(&format!("(?m){pattern}")) {
+             Ok(re) => re,
+-            Err(_) => return malformed_verdict(),
++            Err(_) => return eval.malformed_call_verdict(),
+         };
+-        let candidate = match resolve_runtime_path(
+-            raw_path,
+-            eval.wildcard_values,
+-            eval.workdir,
+-            eval.pending_outputs,
+-            eval.plan_time,
+-        ) {
++        let candidate = match eval.resolve_reader_path(raw_path, negated) {
+             Ok(candidate) => candidate,
+-            Err(deferral) => {
+-                if eval.defer_missing_file_exists && (deferral.stale || !negated) {
+-                    if deferral.pending {
+-                        eval.record_deferred_pending_path(&deferral.path);
+-                    } else {
+-                        eval.record_deferred_path(&deferral.path);
+-                    }
+-                }
+-                return deferral.verdict;
+-            }
++            Err(verdict) => return verdict,
+         };
+         let n = read_text_report(&candidate).and_then(|content| {
+             let caps = re.captures(&content)?;
+@@ -7633,13 +7648,36 @@ fn evaluate_condition_inner(
+         });
+         return compare_runtime_number(n, after, eval);
+     }
++    // One number of a JSON report (issue #1882): `json_value(path, field)`.
++    // Unlike the first match of a regular expression, a field names one place
++    // in the document, whatever the order of its keys.
++    if let Some(rest) = s.strip_prefix("json_value(")
++        && let Some(close) = find_matching_paren(rest)
++    {
++        let after = rest[close + 1..].trim();
++        let args = split_top_level_commas(&rest[..close]);
++        let [raw_path, field] = args.as_slice() else {
++            return eval.malformed_call_verdict();
++        };
++        let field = strip_matching_quotes(field.trim());
++        if json_field_error(field).is_some() {
++            return eval.malformed_call_verdict();
++        }
++        let raw_path = strip_matching_quotes(raw_path.trim());
++        let candidate = match eval.resolve_reader_path(raw_path, negated) {
++            Ok(candidate) => candidate,
++            Err(verdict) => return verdict,
++        };
++        let n = read_text_report(&candidate).and_then(|text| json_number(&text, field));
++        return compare_runtime_number(n, after, eval);
++    }
+     // Runtime file-reading functions (issue #282): `reads_count(path)`,
+     // `wc_lines(path)`, `file_size(path)` — a small pure-read stdlib so
+     // `when` can gate on runtime-produced values, e.g.
+     // `reads_count('{sample}/trimmed/{sample}.fq.gz') > config.min_reads`.
+-    // Only these three names are recognized by THIS loop (`regex_extract`
+-    // above has its own multi-arg parser), only `when` strings reach this
+-    // evaluator, and each function just opens a file and counts — no shell,
++    // Only these three names are recognized by THIS loop (`regex_extract` and
++    // `json_value` above have their own multi-arg parsers), only `when`
++    // strings reach this evaluator, and each function just opens a file and counts — no shell,
+     // no arbitrary code. `{wildcard}` tokens in the path expand against the
+     // caller's wildcard context (unbound tokens cannot exist on disk and
+     // fall into the missing-file semantics below). Relative paths resolve
+@@ -7667,24 +7705,9 @@ fn evaluate_condition_inner(
+         let arg = rest[1..1 + close].trim();
+         let after = rest[close + 2..].trim();
+         let raw_path = arg.trim_matches('"').trim_matches('\'');
+-        let candidate = match resolve_runtime_path(
+-            raw_path,
+-            eval.wildcard_values,
+-            eval.workdir,
+-            eval.pending_outputs,
+-            eval.plan_time,
+-        ) {
++        let candidate = match eval.resolve_reader_path(raw_path, negated) {
+             Ok(candidate) => candidate,
+-            Err(deferral) => {
+-                if eval.defer_missing_file_exists && (deferral.stale || !negated) {
+-                    if deferral.pending {
+-                        eval.record_deferred_pending_path(&deferral.path);
+-                    } else {
+-                        eval.record_deferred_path(&deferral.path);
+-                    }
+-                }
+-                return deferral.verdict;
+-            }
++            Err(verdict) => return verdict,
+         };
+         let n = match name {
+             "file_size" => std::fs::metadata(&candidate).ok().map(|md| md.len() as i64),
+@@ -8103,7 +8126,47 @@ fn resolve_runtime_path(
+     Ok(candidate)
+ }
+ 
+-/// Read a text report for `regex_extract` (issue #312): transparent `.gz`
++/// What is wrong with the field argument of `json_value`, if anything. A field
++/// is a JSON Pointer (RFC 6901) without its leading slash.
++pub(crate) fn json_field_error(field: &str) -> Option<&'static str> {
++    if field.is_empty() {
++        return Some("the field is empty");
++    }
++    if field.starts_with('/') {
++        return Some("the field starts with '/' (write 'a/b', not '/a/b')");
++    }
++    let bad_escape = field
++        .split('~')
++        .skip(1)
++        .any(|rest| !rest.starts_with(['0', '1']));
++    bad_escape.then_some("'~' in the field is not followed by 0 or 1 ('~0' is '~', '~1' is '/')")
++}
++
++/// The number at `field` of a JSON document, or `None` for broken JSON, a
++/// missing field, or a value that is no number. A text is read as
++/// `regex_extract` reads its capture.
++///
++/// An integer outside `i64` has no exact value here. The parser hands one
++/// beyond `u64` over as `f64`, where `1e20` looks the same as its digits
++/// written out, so every number of that size counts as unreadable.
++fn json_number(text: &str, field: &str) -> Option<RuntimeNumber> {
++    const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
++    let document: serde_json::Value = serde_json::from_str(text).ok()?;
++    match document.pointer(&format!("/{field}"))? {
++        serde_json::Value::Number(number) => match number.as_i64() {
++            Some(integer) => Some(RuntimeNumber::Integer(integer)),
++            None => number
++                .as_f64()
++                .filter(|decimal| decimal.abs() < I64_LIMIT)
++                .and_then(RuntimeNumber::finite),
++        },
++        serde_json::Value::String(text) => RuntimeNumber::parse(text),
++        _ => None,
++    }
++}
++
++/// Read a text report for `regex_extract` (issue #312) and
++/// `json_value` (issue #1882): transparent `.gz`
+ /// decompression like the counting fns, bounded at 16 MiB (reports are
+ /// small; the cap keeps every phase's read cheap and predictable).
+ fn read_text_report(path: &Path) -> Option<String> {
+diff --git a/crates/oxo-flow-core/src/executor/tests.rs b/crates/oxo-flow-core/src/executor/tests.rs
+index cbbec15e..a091db7e 100644
+--- a/crates/oxo-flow-core/src/executor/tests.rs
++++ b/crates/oxo-flow-core/src/executor/tests.rs
+@@ -5159,6 +5159,186 @@ fn regex_extract_review_hardening_cases() {
+     }
+ }
+ 
++#[test]
++fn json_value_reads_one_field_of_a_json_report() {
++    // Issue #1882: a field names one place in the document, whatever the
++    // order of the keys — fastp has `total_reads` twice.
++    use super::process::evaluate_condition_with_workdir_and_base_dir;
++
++    let dir = tempfile::tempdir().unwrap();
++    std::fs::write(
++        dir.path().join("qc.json"),
++        r#"{"summary": {"before_filtering": {"total_reads": 100},
++                         "after_filtering": {"total_reads": 80, "q30_rate": 0.927}},
++            "samples": [{"depth": 31}, {"depth": 7}],
++            "by_lane": {"0": 5, "01": 6},
++            "a/b": 1, "m~n": 2, "x.y": 3, "": 4, "~1": 8,
++            "zero": 0, "minus": -3, "small": 1.5e-3, "text_number": " 42 ",
++            "big": 9007199254740993, "i64_max": 9223372036854775807,
++            "above_i64": 9223372036854775808, "above_u64": 100000000000000000000,
++            "yes": true, "word": "PASS", "nothing": null, "list": [1], "table": {"n": 1}}"#,
++    )
++    .unwrap();
++    let config = HashMap::from([
++        ("min_reads".to_string(), toml::Value::Integer(80)),
++        ("min_rate".to_string(), toml::Value::Float(0.92)),
++    ]);
++    let ev = |file: &str, field: &str, tail: &str| {
++        evaluate_condition_with_workdir_and_base_dir(
++            &format!("json_value('{file}', '{field}') {tail}"),
++            &config,
++            &HashMap::new(),
++            Some(dir.path()),
++            None,
++        )
++    };
++    let qc = |field: &str, tail: &str| ev("qc.json", field, tail);
++
++    assert!(qc("summary/before_filtering/total_reads", "== 100"));
++    assert!(qc(
++        "summary/after_filtering/total_reads",
++        ">= config.min_reads"
++    ));
++    assert!(!qc(
++        "summary/after_filtering/total_reads",
++        "> config.min_reads"
++    ));
++    assert!(qc("summary/after_filtering/q30_rate", "> config.min_rate"));
++    assert!(qc("small", "< 0.01") && qc("minus", "== -3"));
++
++    // Lists count from 0; a number is a plain key where the value is a table.
++    assert!(qc("samples/0/depth", "== 31") && qc("samples/1/depth", "== 7"));
++    assert!(!qc("samples/2/depth", ">= 0") && !qc("samples/01/depth", ">= 0"));
++    assert!(!qc("samples/-1/depth", ">= 0") && !qc("samples/-/depth", ">= 0"));
++    assert!(qc("by_lane/0", "== 5") && qc("by_lane/01", "== 6"));
++
++    // `~1` is a slash and `~0` a tilde, decoded once; a dot is a plain character.
++    assert!(qc("a~1b", "== 1") && qc("m~0n", "== 2") && qc("x.y", "== 3"));
++    assert!(qc("~01", "== 8"));
++    assert!(!qc("a/b", ">= 0"));
++
++    // Without a comparison: true above zero.
++    assert!(qc("small", "") && !qc("zero", "") && !qc("minus", ""));
++
++    // Integers compare exactly. One outside i64 closes the gate, as it would
++    // have to be rounded.
++    assert!(qc("big", "> 9007199254740992") && !qc("big", "== 9007199254740992"));
++    assert!(qc("i64_max", "== 9223372036854775807"));
++    // A text that is a number is read like a capture of `regex_extract`.
++    assert!(qc("text_number", "== 42"));
++
++    // What is not a number, or not there, keeps every gate closed.
++    for field in [
++        "above_i64",
++        "above_u64",
++        "yes",
++        "word",
++        "nothing",
++        "list",
++        "table",
++        "missing",
++        "summary/missing/total_reads",
++        "zero/deeper",
++    ] {
++        for tail in ["> 0", "<= 0", "== 0", "!= 0", ""] {
++            assert!(!qc(field, tail), "{field} {tail}");
++        }
++    }
++    // Broken JSON, `NaN` (which JSON does not have) and a missing file.
++    std::fs::write(dir.path().join("cut.json"), r#"{"auc": 0.9, "n": "#).unwrap();
++    std::fs::write(dir.path().join("nan.json"), r#"{"auc": 0.9, "loss": NaN}"#).unwrap();
++    std::fs::write(dir.path().join("empty.json"), "").unwrap();
++    for file in ["cut.json", "nan.json", "empty.json", "missing.json"] {
++        assert!(
++            !ev(file, "auc", "> 0") && !ev(file, "auc", "!= 0"),
++            "{file}"
++        );
++    }
++}
++
++#[test]
++fn json_value_reads_files_like_regex_extract() {
++    // Issue #1882: `.gz`, the 16 MiB cap, wildcards, swapped operands,
++    // quoting and the plan-time deferral are those of `regex_extract`.
++    use super::process::evaluate_condition_with_workdir_and_base_dir;
++
++    let dir = tempfile::tempdir().unwrap();
++    let config = HashMap::new();
++    let wildcards = HashMap::from([("sample".to_string(), "S1".to_string())]);
++    let ev = |expr: &str, wd: Option<&std::path::Path>| {
++        evaluate_condition_with_workdir_and_base_dir(expr, &config, &wildcards, wd, None)
++    };
++    let wd = Some(dir.path());
++
++    let gz = std::fs::File::create(dir.path().join("S1.json.gz")).unwrap();
++    let mut enc = flate2::write::GzEncoder::new(gz, flate2::Compression::default());
++    std::io::Write::write_all(&mut enc, br#"{"a, b": {"c) || (d": 42}}"#).unwrap();
++    enc.finish().unwrap();
++    // The field holds a comma, a paren and an operator: all of it is data.
++    assert!(ev(
++        "json_value('{sample}.json.gz', 'a, b/c) || (d') == 42",
++        wd
++    ));
++    assert!(ev(
++        r#"42 == json_value("{sample}.json.gz", "a, b/c) || (d")"#,
++        wd
++    ));
++    assert!(!ev(
++        "!(json_value('{sample}.json.gz', 'a, b/c) || (d') == 42)",
++        wd
++    ));
++
++    let mut large = String::from(r#"{"n": 1, "pad": ""#);
++    large.push_str(&"x".repeat(16 * 1024 * 1024));
++    large.push_str("\"}");
++    std::fs::write(dir.path().join("large.json"), large).unwrap();
++    assert!(!ev("json_value('large.json', 'n') == 1", wd));
++
++    // A file that is not there yet defers at plan time, also under `!`.
++    assert!(ev("json_value('later.json', 'n') > 0", None));
++    assert!(ev("!(json_value('later.json', 'n') > 0)", None));
++
++    // Malformed calls defer at plan time, where W048 reports them, and fail
++    // closed at execution time.
++    std::fs::write(dir.path().join("n.json"), r#"{"n": 1, "": 1}"#).unwrap();
++    for expr in [
++        "json_value('n.json') >= 0",
++        "json_value('n.json', 'n', 0) >= 0",
++        "json_value('n.json', '') >= 0",
++        "json_value('n.json', '/n') >= 0",
++        "json_value('n.json', 'n~2') >= 0",
++        "json_value('n.json', 'n~') >= 0",
++    ] {
++        assert!(ev(expr, None), "plan time must defer: {expr}");
++        assert!(!ev(expr, wd), "execution must fail closed: {expr}");
++    }
++}
++
++#[test]
++fn every_runtime_reader_is_known_to_the_detectors() {
++    use super::process::{
++        condition_has_runtime_file_atom, condition_has_runtime_reader_atom, is_condition_function,
++    };
++    for name in [
++        "reads_count",
++        "wc_lines",
++        "file_size",
++        "regex_extract",
++        "json_value",
++    ] {
++        let call = format!("config.a && {name}('f', 'x') > 1");
++        assert!(condition_has_runtime_reader_atom(&call), "{name}");
++        assert!(condition_has_runtime_file_atom(&call), "{name}");
++        assert!(is_condition_function(name), "{name}");
++    }
++    assert!(condition_has_runtime_file_atom("file_exists('f')"));
++    assert!(!condition_has_runtime_reader_atom("file_exists('f')"));
++    assert!(!condition_has_runtime_file_atom(
++        "len(config.json_value) > 1"
++    ));
++    assert!(is_condition_function("len") && !is_condition_function("jsonvalue"));
++}
++
+ #[test]
+ fn unquoted_spans_exclude_quoted_arguments() {
+     // The lint layer's E005/W030 scans run on unquoted spans only.
+diff --git a/crates/oxo-flow-core/src/format/placeholders/config_refs.rs b/crates/oxo-flow-core/src/format/placeholders/config_refs.rs
+index 424e6e00..1954a101 100644
+--- a/crates/oxo-flow-core/src/format/placeholders/config_refs.rs
++++ b/crates/oxo-flow-core/src/format/placeholders/config_refs.rs
+@@ -3,66 +3,116 @@ use crate::format::{Diagnostic, Severity};
+ use crate::rule::Rule;
+ use std::sync::LazyLock;
+ 
+-/// W030: `regex_extract(path, pattern, group?)` call-shape checks for
+-/// `when` strings (issue #312) — wrong arity, non-numeric group, or an
+-/// uncompilable pattern is a silent always-false gate at execution time,
+-/// so the authoring error must be loud at validate/lint time.
+-fn lint_regex_extract_calls(when: &str, rule: &Rule, diagnostics: &mut Vec<Diagnostic>) {
++/// The argument lists of every call of `function` in a `when` string, outside
++/// quoted text. The scanners are quote-aware, so quotes, commas and parens
++/// inside an argument do not split it.
++fn when_call_args<'a>(when: &'a str, function: &str) -> Vec<Vec<&'a str>> {
+     let bytes = when.as_bytes();
+-    let needle = b"regex_extract(";
++    let needle = format!("{function}(");
+     let mut quotes = crate::executor::process::QuoteState::default();
++    let mut calls = Vec::new();
+     let mut i = 0usize;
+     while i + needle.len() <= bytes.len() {
+         quotes.advance(bytes, i);
+-        if !quotes.in_quote() && &bytes[i..i + needle.len()] == needle {
++        if !quotes.in_quote() && bytes[i..].starts_with(needle.as_bytes()) {
+             // The call spans multiple quoted arguments — parse the parens
+-            // and args from the FULL string (the scanners are quote-aware).
+-            // `find_matching_paren` scans text AFTER the opening paren.
+-            let open = i + needle.len() - 1;
+-            let Some(close) = crate::executor::process::find_matching_paren(&when[open + 1..])
+-            else {
+-                i += needle.len();
++            // and args from the FULL string. `find_matching_paren` scans
++            // text AFTER the opening paren.
++            let args = i + needle.len();
++            let Some(close) = crate::executor::process::find_matching_paren(&when[args..]) else {
++                i = args;
+                 continue;
+             };
+-            let parts =
+-                crate::executor::process::split_top_level_commas(&when[open + 1..open + 1 + close]);
+-            let mut reason: Option<String> = None;
+-            if parts.len() != 2 && parts.len() != 3 {
+-                reason = Some(format!("{} arguments (expected 2 or 3)", parts.len()));
+-            }
+-            if reason.is_none() && parts.len() == 3 {
+-                let group = crate::executor::process::strip_matching_quotes(parts[2].trim()).trim();
+-                if group.parse::<usize>().is_err() {
+-                    reason = Some(format!("group '{}' is not a number", parts[2].trim()));
+-                }
+-            }
+-            if reason.is_none() && parts.len() >= 2 {
+-                let pattern = crate::executor::process::strip_matching_quotes(parts[1].trim());
+-                if regex::Regex::new(&format!("(?m){pattern}")).is_err() {
+-                    reason = Some("pattern does not compile".to_string());
+-                }
+-            }
+-            if let Some(reason) = reason {
+-                diagnostics.push(Diagnostic {
+-                    severity: Severity::Warning,
+-                    message: format!(
+-                        "when condition has a malformed regex_extract call: {reason} — the gate silently evaluates false at execution time"
+-                    ),
+-                    rule: Some(rule.name.clone()),
+-                    code: "W030".to_string(),
+-                    suggestion: Some(
+-                        "use regex_extract('path', 'pattern', group?) with a numeric group \
+-                         (default 0 = whole match)"
+-                            .to_string(),
+-                    ),
+-                    coercion_rule: None,
+-                });
+-            }
+-            i = open + 1 + close + 1;
++            calls.push(crate::executor::process::split_top_level_commas(
++                &when[args..args + close],
++            ));
++            i = args + close + 1;
+         } else {
+             i += 1;
+         }
+     }
++    calls
++}
++
++/// Warning for a malformed call of a runtime reader: a silent always-false
++/// gate at execution time, so the authoring error must be loud at
++/// validate/lint time.
++fn malformed_call_diagnostic(
++    code: &str,
++    function: &str,
++    reason: &str,
++    suggestion: &str,
++    rule: &Rule,
++) -> Diagnostic {
++    Diagnostic {
++        severity: Severity::Warning,
++        message: format!(
++            "when condition has a malformed {function} call: {reason} — the gate silently evaluates false at execution time"
++        ),
++        rule: Some(rule.name.clone()),
++        code: code.to_string(),
++        suggestion: Some(suggestion.to_string()),
++        coercion_rule: None,
++    }
++}
++
++/// W030: `regex_extract(path, pattern, group?)` call-shape checks for
++/// `when` strings (issue #312) — wrong arity, non-numeric group, or an
++/// uncompilable pattern.
++fn lint_regex_extract_calls(when: &str, rule: &Rule, diagnostics: &mut Vec<Diagnostic>) {
++    for parts in when_call_args(when, "regex_extract") {
++        let mut reason: Option<String> = None;
++        if parts.len() != 2 && parts.len() != 3 {
++            reason = Some(format!("{} arguments (expected 2 or 3)", parts.len()));
++        }
++        if reason.is_none() && parts.len() == 3 {
++            let group = crate::executor::process::strip_matching_quotes(parts[2].trim()).trim();
++            if group.parse::<usize>().is_err() {
++                reason = Some(format!("group '{}' is not a number", parts[2].trim()));
++            }
++        }
++        if reason.is_none() && parts.len() >= 2 {
++            let pattern = crate::executor::process::strip_matching_quotes(parts[1].trim());
++            if regex::Regex::new(&format!("(?m){pattern}")).is_err() {
++                reason = Some("pattern does not compile".to_string());
++            }
++        }
++        if let Some(reason) = reason {
++            diagnostics.push(malformed_call_diagnostic(
++                "W030",
++                "regex_extract",
++                &reason,
++                "use regex_extract('path', 'pattern', group?) with a numeric group \
++                 (default 0 = whole match)",
++                rule,
++            ));
++        }
++    }
++}
++
++/// W048: `json_value(path, field)` call-shape checks for `when` strings
++/// (issue #1882) — wrong arity, or a field that is no JSON Pointer without its
++/// leading slash.
++fn lint_json_value_calls(when: &str, rule: &Rule, diagnostics: &mut Vec<Diagnostic>) {
++    for parts in when_call_args(when, "json_value") {
++        let reason = match parts.as_slice() {
++            [_, field] => crate::executor::process::json_field_error(
++                crate::executor::process::strip_matching_quotes(field.trim()),
++            )
++            .map(str::to_string),
++            _ => Some(format!("{} arguments (expected 2)", parts.len())),
++        };
++        if let Some(reason) = reason {
++            diagnostics.push(malformed_call_diagnostic(
++                "W048",
++                "json_value",
++                &reason,
++                "use json_value('path', 'field') with a slash between the levels, \
++                 such as 'summary/after_filtering/total_reads'",
++                rule,
++            ));
++        }
++    }
+ }
+ 
+ /// W029 (issue #252): `len(config.<key>)` compared against a non-numeric
+@@ -177,14 +227,6 @@ fn comparison_remainder(rest: &str) -> &str {
+ /// wildcard comparison), and an unrecognized atom must be loud at
+ /// validate/lint time rather than silently disabling a rule at run time.
+ fn lint_when_bare_identifiers(when: &str, rule: &Rule, diagnostics: &mut Vec<Diagnostic>) {
+-    const KNOWN_FNS: [&str; 6] = [
+-        "len",
+-        "file_exists",
+-        "regex_extract",
+-        "reads_count",
+-        "wc_lines",
+-        "file_size",
+-    ];
+     for span in crate::executor::process::unquoted_spans(when) {
+         let chars: Vec<char> = span.chars().collect();
+         let mut i = 0usize;
+@@ -232,7 +274,7 @@ fn lint_when_bare_identifiers(when: &str, rule: &Rule, diagnostics: &mut Vec<Dia
+                     }
+                     // Known function heads are vocabulary; an unknown
+                     // `name(` is exactly as fail-open as a bare atom.
+-                    if next == '(' && KNOWN_FNS.contains(&ident.as_str()) {
++                    if next == '(' && crate::executor::process::is_condition_function(&ident) {
+                         continue;
+                     }
+                     if ident == "true" || ident == "false" {
+@@ -349,6 +391,8 @@ pub fn undefined_config_refs(rule: &Rule, config: &WorkflowConfig) -> Vec<Diagno
+         // silent always-false gate at execution time — authoring errors
+         // must be loud at validate/lint time.
+         lint_regex_extract_calls(when, rule, &mut diagnostics);
++        // W048 (issue #1882): the same for `json_value(...)`.
++        lint_json_value_calls(when, rule, &mut diagnostics);
+         // E018 (issue #791): an unrecognized bare identifier has no value,
+         // and since issue #1717 the evaluator fails closed on it — the
+         // condition is false and the rule never runs.
+@@ -429,7 +473,7 @@ pub const INVALID_WHEN_GATE_HEADER: &str =
+ /// execution time. W029 stays lint-only: the evaluator decides the
+ /// comparison false and prunes the rule normally, and `validate`/`lint`
+ /// explain why.
+-const PLAN_GATE_CODES: [&str; 3] = ["E005", "E018", "W030"];
++const PLAN_GATE_CODES: [&str; 4] = ["E005", "E018", "W030", "W048"];
+ 
+ /// Plan-time gate message for a whole workflow, or `None` when clean.
+ ///
+diff --git a/crates/oxo-flow-core/src/format/tests.rs b/crates/oxo-flow-core/src/format/tests.rs
+index c1192635..634bd6b8 100644
+--- a/crates/oxo-flow-core/src/format/tests.rs
++++ b/crates/oxo-flow-core/src/format/tests.rs
+@@ -179,6 +179,68 @@ fn w030_flags_malformed_regex_extract_calls() {
+     }
+ }
+ 
++#[test]
++fn w048_flags_malformed_json_value_calls() {
++    // Issue #1882: a malformed call is a silent always-false gate.
++    let base = r#"
++        [workflow]
++        name = "test"
++
++        [config]
++        min_reads = 5
++
++        [[rules]]
++        name = "r"
++        output = ["out.txt"]
++        when = "{when}"
++        shell = "echo hi"
++    "#;
++    for (when, reason) in [
++        ("json_value('f.json', 'auc') > config.min_reads", None),
++        ("json_value('f.json', 'a~1b/0/m~0n') > 0", None),
++        ("json_value('f.json') > 0", Some("1 arguments (expected 2)")),
++        (
++            "json_value('f.json', 'a', 1) > 0",
++            Some("3 arguments (expected 2)"),
++        ),
++        ("json_value('f.json', '') > 0", Some("the field is empty")),
++        (
++            "json_value('f.json', '/auc') > 0",
++            Some("the field starts with '/'"),
++        ),
++        (
++            "json_value('f.json', 'a~b') > 0",
++            Some("not followed by 0 or 1"),
++        ),
++        (
++            "json_value('f.json', 'auc') > 0 && json_value('f.json', 'n~') > 0",
++            Some("not followed by 0 or 1"),
++        ),
++        // A call inside a quoted argument is data.
++        (
++            "regex_extract('f.txt', 'json_value\\\\(x\\\\) (\\\\d+)', 1) > 0",
++            None,
++        ),
++    ] {
++        let config = WorkflowConfig::parse(&base.replace("{when}", when)).unwrap();
++        let result = validate_format(&config);
++        let found: Vec<_> = result
++            .diagnostics
++            .iter()
++            .filter(|d| d.code.starts_with('W') && d.message.contains("malformed"))
++            .collect();
++        match reason {
++            None => assert!(found.is_empty(), "{when}: {found:?}"),
++            Some(reason) => {
++                assert_eq!(found.len(), 1, "{when}: {found:?}");
++                assert_eq!(found[0].code, "W048", "{when}");
++                assert!(found[0].message.contains(reason), "{when}: {found:?}");
++            }
++        }
++        assert!(result.errors().is_empty(), "{when}: {:?}", result.errors());
++    }
++}
++
+ #[test]
+ fn validate_rejects_injection_in_docker_spec() {
+     let toml = r#"
+@@ -8574,6 +8636,11 @@ fn plan_gate_header_names_the_problem_class() {
+     assert!(gate.starts_with(INVALID_WHEN_GATE_HEADER), "{gate}");
+     assert!(gate.contains("malformed regex_extract call"), "{gate}");
+ 
++    // W048: malformed json_value call → invalid-when header.
++    let gate = plan_gate_error_message(&workflow("json_value('f', '/n') > 0")).expect("W048 gate");
++    assert!(gate.starts_with(INVALID_WHEN_GATE_HEADER), "{gate}");
++    assert!(gate.contains("malformed json_value call"), "{gate}");
++
+     // E005: undefined config reference → undefined-config header (unchanged).
+     let gate = plan_gate_error_message(&workflow("config.missing > 0")).expect("E005 gate");
+     assert!(gate.starts_with(UNDEFINED_CONFIG_GATE_HEADER), "{gate}");
+diff --git a/crates/oxo-flow-web/src/domains/execution/handlers.rs b/crates/oxo-flow-web/src/domains/execution/handlers.rs
+index 6a456320..77da0f97 100644
+--- a/crates/oxo-flow-web/src/domains/execution/handlers.rs
++++ b/crates/oxo-flow-web/src/domains/execution/handlers.rs
+@@ -462,17 +462,7 @@ fn has_fanout_construct(wf: &oxo_flow_core::config::WorkflowConfig) -> bool {
+ /// instead. `file_exists` inside a `when` without a fan-out domain is
+ /// covered too: it is the same probe the static gate would make.
+ fn expansion_reads_disk(wf: &oxo_flow_core::config::WorkflowConfig) -> bool {
+-    // Mirrors `oxo_flow_core::executor::process::condition_has_runtime_file_atom`
+-    // (pub(crate) in core; the five atom spellings are the condition language's
+-    // whole file-atom surface).
+-    const RUNTIME_FILE_ATOMS: [&str; 5] = [
+-        "file_exists(",
+-        "reads_count(",
+-        "wc_lines(",
+-        "file_size(",
+-        "regex_extract(",
+-    ];
+-    let when_reads_files = |when: &str| RUNTIME_FILE_ATOMS.iter().any(|atom| when.contains(atom));
++    let when_reads_files = oxo_flow_core::executor::process::condition_has_runtime_file_atom;
+     wf.rules.iter().any(|rule| {
+         !rule.input_groups.is_empty()
+             || rule
+@@ -2493,7 +2483,7 @@ pub async fn create_run(
+ 
+         // Plan-time gate parity with the CLI (issues #1289, #1463 F1):
+         // undefined `{config.*}` references (E005) and invalid `when`
+-        // conditions (E018/W030) fail admission with the same message the
++        // conditions (E018/W030/W048) fail admission with the same message the
+         // CLI prints, header included.
+         if let Some(gate) = oxo_flow_core::format::plan_gate_error_message(&effective_config) {
+             return Err(err(StatusCode::BAD_REQUEST, "RUN_ERROR", gate));
+diff --git a/docs/guide/i18n/state.json b/docs/guide/i18n/state.json
+index b656853e..b0de52f0 100644
+--- a/docs/guide/i18n/state.json
++++ b/docs/guide/i18n/state.json
+@@ -163,8 +163,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "5b0a5dd2757583c6c28771fa6f0526e7d7e008367a3d1c51a3624d1fbb71e9e3",
+-      "target_sha256": "a5e01f5b4bd05f062a748a2b31bbc7510613e6fcd1e15bccb383c27eee550613",
++      "source_sha256": "8078bfb83d7bbde835b93b01c9bf1a2f1d277f9c8ecee8d15f34c2168484072b",
++      "target_sha256": "6722b92bfe2ba2605b3f55d3680ee3f8cc9b75129abd1f118c53d7aca048b9e7",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -423,8 +423,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "29c7ec57b35eae54f89ae16ffd824749ebf969c11b4e4c23f16f930e8a2e9362",
+-      "target_sha256": "33bd550605547424b16363261f0d9152b7d7cd1aae52b0e7a8140044faf84a5a",
++      "source_sha256": "4496b3138a18b12f343f820700305e90146cc27cb5b4d57cc38a2695381c5307",
++      "target_sha256": "a7ccc95b73fb1ca507c39b257a03cb22559979dd164cfe57a4d0a258d8ee3869",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -527,8 +527,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "425658ded9479e85084b303767f81cfef9b6f6bd24022cd1aed9340911bc31bf",
+-      "target_sha256": "9045a924b6b72d7a223492370396f6016e329351e07136f1769e36c51bfd5bf0",
++      "source_sha256": "dc8848068d83f59f7f391871a94c78af44609e95b63b90ea2c8374b9bc3512fe",
++      "target_sha256": "b64ab65a47a8449c813540fa17ad4145a0c952dfc7ae34340e7aeadb2f288be3",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -878,8 +878,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "1464d9f698d53db25d138acec9d1d8d04a41bd4381a5bf66bd79165846e8a8c4",
+-      "target_sha256": "782e9a7cffb40cf0d0901b674fd56c728c525f168cc3521e84e81518fde09b6c",
++      "source_sha256": "28bec95dd3cced1d3dc51fc380de93fc8b172f4fefafee382fff57e3ec5f12b3",
++      "target_sha256": "bffd24928556ff91e2c829fe72c5b7d3b113b8f911b0c33d11d804c820f97169",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -1255,8 +1255,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "ee7667ed6318c9c74240c662865bb55444feef5a97f2f2eba44f5b666d588580",
+-      "target_sha256": "2ebcdb1bacb560a4eea7425f7079f1b47677c76d3b2af9552cf7bcd1af5e9f2d",
++      "source_sha256": "2661cfa9e2fca9923796c49300d17b225082158f158f4a1bf9c5b77189a1f3d4",
++      "target_sha256": "fd962713d49f1fe75eaa94a5bac2e9638ad99974aba5c0d31e49cc1e090f90c0",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -1372,8 +1372,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "28f3a78910e090173a0e26a404ff690e83c5e1fbc3a741b8a6140ebcea82c676",
+-      "target_sha256": "d7da02075b584196cab04641eaa13289906cbd50bbec90cda3d8bd3199c16ae8",
++      "source_sha256": "37f34826214b1fb4b5fec14f2a5e6c1f0f5a5bea8721a60322170abfb16a7938",
++      "target_sha256": "2c7a63d91017b0bc4fedfd71db84f547d3a515381b3542f19d99099124db8892",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+@@ -1424,8 +1424,8 @@
+       "model": "codex-direct",
+       "provider": "coding_agent",
+       "review_status": "agent_authored_unreviewed",
+-      "source_sha256": "5572d56d6e18205e617a48f8e2710b3a5fd71b0296dfe49302bad42d0775c2e4",
+-      "target_sha256": "892e3043924f12443ba4df007c2452e7ea201f76f399c9f3b12b89e9d308e5c4",
++      "source_sha256": "12dd6c2b4a075f11fb0b31fa4c3b088130cb81380999d091218f7ede9917786c",
++      "target_sha256": "eba47193c8cc58c7e091784d6e849a1fd652c0748dcda5a9091fef52e31069eb",
+       "usage": {
+         "input_tokens": 0,
+         "output_tokens": 0
+diff --git a/docs/guide/src-zh/commands/dry-run.md b/docs/guide/src-zh/commands/dry-run.md
+index 1731d25d..5a9eef97 100644
+--- a/docs/guide/src-zh/commands/dry-run.md
++++ b/docs/guide/src-zh/commands/dry-run.md
+@@ -122,7 +122,7 @@ Sample readiness: 87/100 complete, 13 waiting
+ - **集群路由 `--profile` 上的仅集群指令**（issue #1659）——`--profile` 路由到集群（`[cluster]` 生效）时，将执行的规则（`scratch = true`、`localrule = true`、`checkpoint = true`）会被拒绝，消息与 `run --profile` 和 `cluster submit`（包括 `cluster submit --dry-run`）相同且可操作，按序列出每个违规者——包括展开/默认的 `sample_pattern` 实例、重入重放实例，以及生产者将执行的延迟 `output_pattern` 使用方模板（按模板名报告，因为其实例仅在生产者运行后已知）。持久化 `checkpoint.output_pattern_domains` 从失效后检查点只读重放（已应用配置/输入失效——与 `run --profile` 重放快照相同），因此重放使用方实例出现在计划中；即使生产者是已完成跳过，非跳过重放使用方也按 `run --profile` 相同方式门禁。生产者现已失效的陈旧域不重放。执行集外的 `when`-false 及其他跳过规则不算违规者。本地计划和非集群配置继续遵循这些指令。
+ - **集群放置策略验证**（issue #1663）——当集群路由的 `--profile` 带 `[cluster.placement]` 时，该表使用与 `run --profile` 和 `cluster submit` 相同的规则验证：未知/无效值（空或重复分区、分区中含空白或逗号、未知 strategy/fallback/match 维度、空 match、不匹配的 probe、非正或超过 300s 的 probe_timeout）以及非 HPC/云后端上的 placement 均以 `code: "CLUSTER_PLACEMENT"`、`kind: "cluster_plan_gate"`、`directive: "[cluster.placement]"`、`rules: []` 和共享可操作 `message` 阻断计划。工作流中的未知 placement 键会更早被键白名单拒绝（`E017`）。
+ 
+-被阻断时，计划仍会渲染，以便看到有问题的规则和命令；但 `dry-run` 会在打印其人类可读或 `--json` 计划文档**之后**以非零状态退出，且不打印 `To execute: oxo-flow run …` 建议（改为显示显式 `plan is not runnable` 行）。输入缺失的可选规则本身不是阻断项；它们归类为 `SkippedOptional` / `skip-optional-inputs`（JSON 中为 `optional_skipped`），其余计划仍可运行。例外是真正跳过的可选规则阻塞**必需**非可选下游规则（直接或间接）：`run` 会按 #1624 契约使该规则失败，因此计划添加 `OPTIONAL_DEPENDENCY` 阻断项并不可运行。自身 `when` 条件在计划期判定为 false 的下游规则对本地执行器不是阻断项：`when` 主导阻塞依赖分类（此处和本地 `run` 中均如此），因此该规则报告为 `skip / when condition false`（`skip-when-condition`），即使可选上游被跳过或中间规则被阻塞，计划仍可运行。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`）不会判定为 false，仍受阻塞分类约束；`run --profile` 会从提交中剪除计划期门禁关闭的规则，而不是将其计为跳过。
++被阻断时，计划仍会渲染，以便看到有问题的规则和命令；但 `dry-run` 会在打印其人类可读或 `--json` 计划文档**之后**以非零状态退出，且不打印 `To execute: oxo-flow run …` 建议（改为显示显式 `plan is not runnable` 行）。输入缺失的可选规则本身不是阻断项；它们归类为 `SkippedOptional` / `skip-optional-inputs`（JSON 中为 `optional_skipped`），其余计划仍可运行。例外是真正跳过的可选规则阻塞**必需**非可选下游规则（直接或间接）：`run` 会按 #1624 契约使该规则失败，因此计划添加 `OPTIONAL_DEPENDENCY` 阻断项并不可运行。自身 `when` 条件在计划期判定为 false 的下游规则对本地执行器不是阻断项：`when` 主导阻塞依赖分类（此处和本地 `run` 中均如此），因此该规则报告为 `skip / when condition false`（`skip-when-condition`），即使可选上游被跳过或中间规则被阻塞，计划仍可运行。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value`）不会判定为 false，仍受阻塞分类约束；`run --profile` 会从提交中剪除计划期门禁关闭的规则，而不是将其计为跳过。
+ 
+ `--json` 增加以下顶层字段：
+ 
+@@ -339,7 +339,7 @@ Warning: 1 instance completed with sample_pattern 'data/{sample}.txt' whose samp
+ 
+ 工作流文件不存在时使用 `code` = `NOT_FOUND`（拼错的路径绝不会被误标为语法问题），工作流解析/反序列化失败使用 `PARSE`（与 `validate --json` 和 `lint --json` 相同），其他计划前失败使用 `ERROR`，包括未知尾部 `--flag`（覆盖解析器错误包装进信封）。`--json` 放在尾部覆盖 token 之后仍会被识别为全局标志以输出信封；错放标志本身会带指引报告。计划文档打印**后**检测到的失败（E011 shell 安全阻断、缺失必需源输入、集群路由 `--profile` 上的仅集群指令、元数据契约错误，或声明的 pixi 清单不存在）保持单文档契约：计划仅打印一次，带 `runnable: false`（前三项带 `blocked` 发现），命令非零退出——不输出第二份文档。`To execute:` 运行命令仅为可执行计划打印，并从当前调用推导（issue #1659）：携带实际 `--profile <name>`、显式 `-d <workdir>`、选择标志（`-t`、`--module`、`--samples`）、已应用运行上下文（`--rerun`、`--resume-failed`、`--verify-outputs`、`--skip-ref-build`、`--cache-dir`）和非敏感配置覆盖。`--arg KEY=VALUE` 条目作为标志输出在尾部位置覆盖（`KEY=VALUE` / `--KEY=VALUE` / `--KEY VALUE`）之前，保持位置参数后 `--arg` 的优先级（重复键保留 `--arg` 值）。敏感覆盖（`[config] key = { sensitive = true }`）从建议省略，避免其值回显到终端。集群路由配置建议 `oxo-flow run <workflow> --profile <name>`，不含仅本地的 `-j`；本地计划保留 `-j <n>`。集群路由且带 `[cluster.placement]` 的配置还会打印有效策略和合格池（人类可读 `Placement:` 块；JSON `placement.policy` / `eligible_pool`），而不探测调度器。传入 `--resolve-placement` 会执行一次显式只读探测，并在 `Placement: resolved (read-only probe, nothing submitted)` / JSON `placement.resolved[]` 下添加每条规则预期选择的**近似预览**。该预览按数组签名（模板、指令、依赖集）静态分批，上限为 `min(max_array_size, max_submitted)`，并在一次性状态中核算每个静态块的元素预留；它不模拟每轮配额、运行时 `when` 门禁、结算时机或跨规则在途竞争，因此实际运行可能以不同方式拆分块。该标志要求集群路由配置带 `[cluster.placement]`，且绝不提交作业。
+ 
+-计划前失败包括共享计划期门禁，因此 dry-run 与 `run` 以相同措辞拒绝相同工作流：未定义的 `{config.<key>}`（[E005](../reference/glossary.md#diagnostic-codes)，绝不放宽），无效的 `when` 条件（E018 裸标识符、W030 格式错误的 `regex_extract(...)`；标题 `workflow has invalid when conditions — fix before running: …`），以及规则未声明任何来源的引擎保留占位符——无 `log =` 的 `{log}`/`{log[0]}`、无内存的 `{memory}`、transform combine shell 外的 `{chunks}`、N > 0 的 `{log[N]}`，或无 `[[values]]` 表或规则扇出绑定可提供的 `{values.<name>}` 引用——`envvars` 值、字符串参数值和 `benchmark` 路径绝不接受命名空间展开，因此即使表或绑定提供名称，该 token 在这些位置仍被拒绝（E024）。E024 遵循迁移逃生口：设置 `[engine] strict_placeholders = false`（或 `OXO_FLOW_STRICT_PLACEHOLDERS=0`）时 dry-run 打印警告并照旧规划——但输出路径中的裸 `{log}`/`{memory}`/`{chunks}`/`{threads}`/`{effective_threads}`/`{effective_memory_mb}`/`{input}`/`{output}` 被无条件输出路径门禁拒绝，因此计划门禁仍失败关闭。
++计划前失败包括共享计划期门禁，因此 dry-run 与 `run` 以相同措辞拒绝相同工作流：未定义的 `{config.<key>}`（[E005](../reference/glossary.md#diagnostic-codes)，绝不放宽），无效的 `when` 条件（E018 裸标识符、W030 格式错误的 `regex_extract(...)`、W048 格式错误的 `json_value(...)`；标题 `workflow has invalid when conditions — fix before running: …`），以及规则未声明任何来源的引擎保留占位符——无 `log =` 的 `{log}`/`{log[0]}`、无内存的 `{memory}`、transform combine shell 外的 `{chunks}`、N > 0 的 `{log[N]}`，或无 `[[values]]` 表或规则扇出绑定可提供的 `{values.<name>}` 引用——`envvars` 值、字符串参数值和 `benchmark` 路径绝不接受命名空间展开，因此即使表或绑定提供名称，该 token 在这些位置仍被拒绝（E024）。E024 遵循迁移逃生口：设置 `[engine] strict_placeholders = false`（或 `OXO_FLOW_STRICT_PLACEHOLDERS=0`）时 dry-run 打印警告并照旧规划——但输出路径中的裸 `{log}`/`{memory}`/`{chunks}`/`{threads}`/`{effective_threads}`/`{effective_memory_mb}`/`{input}`/`{output}` 被无条件输出路径门禁拒绝，因此计划门禁仍失败关闭。
+ 
+ ## 示例 {#examples}
+ 
+diff --git a/docs/guide/src-zh/commands/run.md b/docs/guide/src-zh/commands/run.md
+index f4a15bff..8084a989 100644
+--- a/docs/guide/src-zh/commands/run.md
++++ b/docs/guide/src-zh/commands/run.md
+@@ -589,7 +589,7 @@ Error: workflow references undefined config variables — fix before running:
+ 
+ 此计划期门禁**不受** `[engine] strict_placeholders` 或 `OXO_FLOW_STRICT_PLACEHOLDERS=0` 控制——这些开关只软化上述执行时渲染命令扫描。未定义键无值可警告，因此运行在 DAG 构建前中止。`validate` 和 `lint` 以静态 [E005](../reference/glossary.md#diagnostic-codes) 呈现相同问题，因此文档化的 validate → dry-run → run 路径会先捕获。
+ 
+-同一计划期门禁还会拒绝无效的 `when` 条件——未识别的裸标识符（E018）或格式错误的 `regex_extract(...)` 调用（W030）——标题为 `workflow has invalid when conditions — fix before running: …`；而非数值的 `len(config.<key>)` 比较（W029）仅限 lint：门控求值为 false，规则正常跳过。
++同一计划期门禁还会拒绝无效的 `when` 条件——未识别的裸标识符（E018）或格式错误的 `regex_extract(...)`（W030）或 `json_value(...)`（W048）调用——标题为 `workflow has invalid when conditions — fix before running: …`；而非数值的 `len(config.<key>)` 比较（W029）仅限 lint：门控求值为 false，规则正常跳过。
+ 
+ ### 未绑定保留占位符在计划期失败 {#unbound-reserved-placeholders-fail-at-plan-time}
+ 
+@@ -853,7 +853,7 @@ Config change:
+   …
+ ```
+ 
+-`when` 门禁在执行时关闭，规则报告在 **Skipped (when condition false)** 下并带 `⊘`（配置变更复用视图中为 `⊝`）——门禁关闭规则是跳过而非失败（检查点侧显示及带陈旧 `failed_rules` 旧检查点见 [status](status.md#when-gated-off-rules)）。在本地执行器中，对于计划期判定为 false 的条件，`when` 门禁主导阻塞依赖分类：位于被跳过的可选生产者或失败上游下游的 `when`-false 规则按其自身条件跳过，绝不计入 `failed` 或 `blocked`，与 `dry-run` 的 `skip-when-condition` 判定一致。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`）不会判定为 false，不能绕过阻塞分类。在 `run --profile` 上，计划期门禁关闭的规则会从提交中剪除（从集群结果计数中省略而非计为跳过），且阻塞传播先于派发时运行时 `when` 门禁运行，因此失败上游下游的运行时 false 规则可能被记录为阻塞。
++`when` 门禁在执行时关闭，规则报告在 **Skipped (when condition false)** 下并带 `⊘`（配置变更复用视图中为 `⊝`）——门禁关闭规则是跳过而非失败（检查点侧显示及带陈旧 `failed_rules` 旧检查点见 [status](status.md#when-gated-off-rules)）。在本地执行器中，对于计划期判定为 false 的条件，`when` 门禁主导阻塞依赖分类：位于被跳过的可选生产者或失败上游下游的 `when`-false 规则按其自身条件跳过，绝不计入 `failed` 或 `blocked`，与 `dry-run` 的 `skip-when-condition` 判定一致。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value`）不会判定为 false，不能绕过阻塞分类。在 `run --profile` 上，计划期门禁关闭的规则会从提交中剪除（从集群结果计数中省略而非计为跳过），且阻塞传播先于派发时运行时 `when` 门禁运行，因此失败上游下游的运行时 false 规则可能被记录为阻塞。
+ 
+ 变换拆分集（`transform.split.values_from`）变化通过烘焙输入列表检测，因此拆分值变化时分块规则正确重新组合。
+ 
+diff --git a/docs/guide/src-zh/commands/validate.md b/docs/guide/src-zh/commands/validate.md
+index 79d3afbc..7b8a3022 100644
+--- a/docs/guide/src-zh/commands/validate.md
++++ b/docs/guide/src-zh/commands/validate.md
+@@ -150,7 +150,7 @@ oxo-flow validate pipeline.oxoflow
+ 
+ [W034](../reference/glossary.md#diagnostic-codes) 出于相同可运行性原因呈现：越界 `{input[9]}`/`{output[9]}` 或规则未声明的命名键会渲染为字面花括号文本，并在执行期占位符门禁失败。
+ 
+-警告保持退出码 `0`——仅错误失败（共享 CLI 退出码契约见 [`run`](run.md#exit-codes)）。`validate` 自身范围限于 `W024`、`W034`、`SCI-AGG-RACE`（可运行性），以及数据检查建议 `SCI-REF-NAMING` / `SCI-BAM-M5` / `SCI-COUNTS-INT` / `SCI-DB-LOAD`（本地证据；见下文）。错误——包括 [E005](../reference/glossary.md#diagnostic-codes) 未定义配置变量和 [E018](../reference/glossary.md#diagnostic-codes) 裸 `when` 标识符——始终会被报告；`W030`（格式错误的 `regex_extract`）是 `lint` 警告，同时会在计划期使 `run`/`dry-run` 失败。完整最佳实践扫描仍由 [`lint`](lint.md) 负责，`warnings` 数组仅含可运行性警告和非阻断数据建议。运行时相应未绑定占位符 WARN 按（实例、占位符）发出一次：一个实例内多个渲染点（输出模式 + 命令）合并为一行——即问题报告者看到的双重打印——但每个扇出实例仍各记一行，因为消息点名展开实例（`step1_lane_L1`）而非模板规则。
++警告保持退出码 `0`——仅错误失败（共享 CLI 退出码契约见 [`run`](run.md#exit-codes)）。`validate` 自身范围限于 `W024`、`W034`、`SCI-AGG-RACE`（可运行性），以及数据检查建议 `SCI-REF-NAMING` / `SCI-BAM-M5` / `SCI-COUNTS-INT` / `SCI-DB-LOAD`（本地证据；见下文）。错误——包括 [E005](../reference/glossary.md#diagnostic-codes) 未定义配置变量和 [E018](../reference/glossary.md#diagnostic-codes) 裸 `when` 标识符——始终会被报告；`W030`（格式错误的 `regex_extract`）和 `W048`（格式错误的 `json_value`）是 `lint` 警告，同时会在计划期使 `run`/`dry-run` 失败。完整最佳实践扫描仍由 [`lint`](lint.md) 负责，`warnings` 数组仅含可运行性警告和非阻断数据建议。运行时相应未绑定占位符 WARN 按（实例、占位符）发出一次：一个实例内多个渲染点（输出模式 + 命令）合并为一行——即问题报告者看到的双重打印——但每个扇出实例仍各记一行，因为消息点名展开实例（`step1_lane_L1`）而非模板规则。
+ 
+ 规则未声明任何内容的引擎保留占位符（`{log}`、`{memory}`、`{chunks}`）强于这些警告：即下文说明的 E024 **错误**。
+ 
+diff --git a/docs/guide/src-zh/how-to/conditional-rules.md b/docs/guide/src-zh/how-to/conditional-rules.md
+index 832ca7ae..31f14ba8 100644
+--- a/docs/guide/src-zh/how-to/conditional-rules.md
++++ b/docs/guide/src-zh/how-to/conditional-rules.md
+@@ -59,7 +59,7 @@ when = 'file_exists("panel_of_controls.vcf.gz")'
+ 
+ ### 数据依赖门禁（运行时函数） {#data-dependent-gates-runtime-functions}
+ 
+-`when` 还可以检查同一次运行中先前生成的文件 —— 门禁因此变为数据依赖。`when` 字符串可使用六个只读函数：
++`when` 还可以检查同一次运行中先前生成的文件 —— 门禁因此变为数据依赖。`when` 字符串可使用七个只读函数：
+ 
+ | 函数 | 读取 | 返回 |
+ |---|---|---|
+@@ -68,6 +68,7 @@ when = 'file_exists("panel_of_controls.vcf.gz")'
+ | `wc_lines(path)` | 任意文本文件（纯文本或 `.gz`） | 解压后内容的行数 |
+ | `file_size(path)` | 任意文件 | 字节大小 |
+ | `regex_extract(path, pattern, group?)` | 任意文本文件 | 从首个正则匹配解析出的数字，可为整数或小数（如 `92.7`）（group 默认 0 = 整个匹配；捕获文本必须是数字） |
++| `json_value(path, field)` | JSON 文件（纯文本或 `.gz`） | `field` 处的数字，各层级以斜杠分隔：`auc`、`summary/after_filtering/total_reads`、`samples/0/depth`（[详情](../reference/workflow-format.md#data-dependent-when-gates)） |
+ | `file_exists(path)` | — | 真值探测 —— 仅路径存在时为 `true`（不要写 `== 1`） |
+ 
+ ```toml
+@@ -113,7 +114,7 @@ when = "wildcard.chr == 'chr1'"     # scatter variable (scatter.variable = "chr"
+ - `{config.<key>}` 与 `{wildcard.<key>}` 可作为 `when` 操作数（求值器会将它们规范化为裸的 `config.<key>` / `wildcard.<key>` 形式）。在 `input_groups` 规则中，`when` 里的裸 `{sample}` 风格实例占位符会在求值前按实例固化为带引号字面量（真值位置为 `true`/`false`）；在配对/组/`[[values]]` 扇出中请使用 `wildcard.<key>` 或 `{wildcard.<key>}`。
+ - 未绑定通配符比较求值为 false；`oxo-flow lint` 将 `when` 中引用任何配对/组、`[[values]]` 或 scatter 变量都无法绑定的键标记为 **W027**。
+ 
+-**逐实例条件中的运行时文件探测与读取器（`W047`）。** 将 `wildcard.<key>`（或 `{meta.<column>}`）谓词与 `file_exists('results/reference/.long_contig.flag')` 等运行时文件原子或运行时读取器（`wc_lines`、`reads_count`、`file_size`、`regex_extract`）混合的逐实例条件在配对/组/`[[values]]` 扇出时仍在 DAG 构建时决定（遵循 `wildcard.`/`{meta.}` 规则）。在新工作目录上，生产者规则在运行期间写入的标志尚不存在，因此计划时判定为 false，该实例绝不进入计划。后续生产者无法重新接纳被丢弃的实例 —— 互补的 `!file_exists(...)` 可能先被计划，然后在标志存在时于运行时跳过，导致没有输出。因此 `dry-run` 和 `run` 会发出 **W047**，指明规则、引用的 `wildcard.<key>` / `{meta.<column>}` 上下文和值（结构化记录中的 `wildcard_context` / `meta_context`）、原始条件、展开后的具体缺失路径，以及任何生产者规则；`--json` 的 `plan_warnings` 中出现相同结构化警告。变通方案：计划前确保正向缺失路径存在（例如 `touch results/reference/.long_contig.flag`），安排输入使其在构建计划时存在，或将运行时文件项替换为计划阶段谓词（`config.*`、`wildcard.*`、`{meta.*}`）。非匹配通配符或配置标志的普通计划阶段裁剪保持静默 —— 只有无法确定的运行时文件原子实际导致丢弃时，W047 才会触发。规则自身的 `scatter.variable` 在该过滤之后绑定，因此 scatter 实例改为在计划时和执行时求值：不匹配的实例跳过而非被丢弃，缺失的运行时文件在计划时延迟。
++**逐实例条件中的运行时文件探测与读取器（`W047`）。** 将 `wildcard.<key>`（或 `{meta.<column>}`）谓词与 `file_exists('results/reference/.long_contig.flag')` 等运行时文件原子或运行时读取器（`wc_lines`、`reads_count`、`file_size`、`regex_extract`、`json_value`）混合的逐实例条件在配对/组/`[[values]]` 扇出时仍在 DAG 构建时决定（遵循 `wildcard.`/`{meta.}` 规则）。在新工作目录上，生产者规则在运行期间写入的标志尚不存在，因此计划时判定为 false，该实例绝不进入计划。后续生产者无法重新接纳被丢弃的实例 —— 互补的 `!file_exists(...)` 可能先被计划，然后在标志存在时于运行时跳过，导致没有输出。因此 `dry-run` 和 `run` 会发出 **W047**，指明规则、引用的 `wildcard.<key>` / `{meta.<column>}` 上下文和值（结构化记录中的 `wildcard_context` / `meta_context`）、原始条件、展开后的具体缺失路径，以及任何生产者规则；`--json` 的 `plan_warnings` 中出现相同结构化警告。变通方案：计划前确保正向缺失路径存在（例如 `touch results/reference/.long_contig.flag`），安排输入使其在构建计划时存在，或将运行时文件项替换为计划阶段谓词（`config.*`、`wildcard.*`、`{meta.*}`）。非匹配通配符或配置标志的普通计划阶段裁剪保持静默 —— 只有无法确定的运行时文件原子实际导致丢弃时，W047 才会触发。规则自身的 `scatter.variable` 在该过滤之后绑定，因此 scatter 实例改为在计划时和执行时求值：不匹配的实例跳过而非被丢弃，缺失的运行时文件在计划时延迟。
+ 
+ 极性和归属决定补救方式：只为正向极性、非待生成目标的缺失路径提供预创建建议。`!file_exists(...)` 下的缺失目标已因不存在而满足，绝不报告或建议预创建（预创建会关闭门禁）；同时依赖 `!file_exists('a.flag')` 和 `file_exists('b.flag')` 的丢弃只指明 `b.flag`。运行时读取器路径在通配符展开后记录（`counts/S1.txt`，绝不是 `counts/{sample}.txt`）。待生成输出和 `produced_by` 匹配在域值（样本组、配对、`[[values]]`、scatter）上展开的**具体实例化**输出路径，绝非原始模板：单样本 `S1` 的生产者声明 `out/{sample}.txt`，生成 `out/S1.txt`，因此陈旧或缺失的 `out/summary.txt` 属于普通路径（非待生成），不归因于该生产者。陈旧的待生成输出（磁盘存在且是本次运行的具体输出）即使在 `!(wc_lines('counts.txt') > 100)` 这类否定运行时读取器下也会报告；待生成输出路径使用非预创建措辞（`pending output path(s) not yet regenerated`，说明生产者会在运行期间重新生成），而缺失的否定 `file_exists` 或缺失的非待生成读取器路径不报告。运行中实例化的运行时 `output_pattern` 使用方使用相同警告，但措辞针对运行时（`during runtime output_pattern instantiation`），即使警告在计划后记录，`run --json` 也会携带。
+ 
+@@ -150,7 +151,7 @@ when = "len('a.txt') > 1"            # quoted literal: 5 characters
+ 
+ `len()` 统计数组条目、字符串字符或表键。缺失配置键长度为 0，因此 `len(config.x) == 0` 同时覆盖空列表和未定义键。注意，裸 `config.gene_sets` 即使空数组也为**true**（值存在）—— 需要以空值控制规则时使用 `len(...) > 0`。带引号字符串字面量统计字符；未加引号的类路径项不会隐式读取文件（文件数据使用 `file_size`、`wc_lines` 或 `reads_count`）。
+ 
+-比较阈值可以是数字（整数或小数，裸写或带引号）、数值型 `config.<key>` 值，或逐实例 `wildcard.<key>` / `{meta.<column>}` 值。非数值阈值（例如 `'few'`）失败关闭，并被 `lint` 标记为 W029；它不会中止运行——规则只是像任何其他为假的 `when` 一样被跳过。相同的阈值形式适用于 `regex_extract(...)`、`reads_count(...)`、`wc_lines(...)` 和 `file_size(...)`。
++比较阈值可以是数字（整数或小数，裸写或带引号）、数值型 `config.<key>` 值，或逐实例 `wildcard.<key>` / `{meta.<column>}` 值。非数值阈值（例如 `'few'`）失败关闭，并被 `lint` 标记为 W029；它不会中止运行——规则只是像任何其他为假的 `when` 一样被跳过。相同的阈值形式适用于 `regex_extract(...)`、`json_value(...)`、`reads_count(...)`、`wc_lines(...)` 和 `file_size(...)`。
+ 
+ ### 逻辑运算符 {#logical-operators}
+ 
+diff --git a/docs/guide/src-zh/reference/glossary.md b/docs/guide/src-zh/reference/glossary.md
+index b913a24f..a3ae7af6 100644
+--- a/docs/guide/src-zh/reference/glossary.md
++++ b/docs/guide/src-zh/reference/glossary.md
+@@ -536,7 +536,8 @@ oxo-flow 每个静态检查都带稳定码，便于工具和你编程分支：
+ | `W044` | *(info；`lint` 发出)* 规则声明 `resources.gpu` 或 `resources.gpu_spec.count > 0`。GPU 默认不是本地调度约束——本地执行器视为元数据，不门禁派发，不串行化 GPU 规则（规则开始也警告）。仅建议，因此 `lint --strict` 不会使集群目标工作流失败。本地强制 opt-in：`--max-gpus N`/`OXO_FLOW_MAX_GPUS=N` 启用容量池（需求 `max(gpu, gpu_spec.count)`，预留 `min(demand, N)`；显式 `--max-gpus 0` 覆盖环境），或声明 `[resource_groups.<pool>]` 并经 `resources.groups` 消费。集群映射因后端而异：SLURM/PBS/SGE 优先 `gpu_spec`（回退 `resources.gpu`）；LSF 仅读 `resources.gpu`（仅 `gpu_spec` 规则警告且无指令）；Kubernetes/AWS Batch 优先 `resources.gpu`（回退 `gpu_spec.count`）；GCP Batch 和 Tencent Batch 不映射 GPU |
+ | `W045` | *（`lint` 发出）* 规则声明的 `script` 文件不存在——执行时确定性失败。`E025` 的 lint 镜像（同一共享解析器、`{config.*}` 展开、动态/`scratch` 跳过）；`validate` 以硬错误报告 |
+ | `W046` | *（由 `validate` 和 Web `POST /api/pipelines/validate` 在 `warnings[]`、提供工作流目录的 `lint`、`dry-run` 在 stderr `Output symlink warnings:` + JSON `output_symlink_warnings[]`，以及本地规则完成/复用和集群计划复用/落定/采用的运行时警告发出）* 工作流/工作目录基下已存在的具体声明输出路径是目标绝对或含 `..` 的符号链接（且路径词法包含——绝对/`..` 输出绝不检查 W046，留给格式诊断：lint 对绝对输出报 W017、对 `..` 输出报 E009；validate 对 `..` 报 E009 但不呈现 W017；dry-run 两者均不发；不遍历中间符号链接）。本地 CLI/Slurm 验证仅在目标存在时跟随——悬空目标作为缺失声明输出失败——但传输结果树（bundle 提取、`oxo-flow pull`、Web 远程集群拉取）拒绝绝对/`..` 目标并使整个提取失败，Web 文件服务/目录 zip 下载绝不跟随符号链接。无 `..` 的相对树内目标原样通过归档提取，但 Web API 仍不服务或下载。预检界面跳过通配符/`output_pattern` 模板（如 `results/{sample}.bam`）和 `scratch = true` 规则；新运行创建的符号链接执行前不可知，因此提取/服务边界报告违规成员、目标、策略和修复（Web files API 为 `415 NOT_REGULAR_FILE`）。修复为将声明输出写为普通文件（复制或 reflink 目标），或仅关心归档传输时使用无 `..` 组件的相对树内符号链接。见[符号链接输出策略](../how-to/run-on-cluster.md#symlink-outputs-policy) |
+-| `W047` | *（通配符/运行时 `output_pattern` 展开警告；`dry-run`/`run` 以结构化 `plan_warnings` 呈现，不是 `lint`/`validate` 诊断。任何展开通配符的命令——`validate`、`lint`、`touch`、`dry-run --samples` 等——也可能打印一次核心 tracing 行，重复展开去重，每次展开最多 100 条不同警告）* 每实例 `when` 条件（`wildcard.<key>` 或 `{meta.<column>}`）因引用尚不能决定的运行时文件原子而被丢弃——典型为 `file_exists('results/reference/.long_contig.flag')`，其 flag 由生产者规则运行中写入；或对陈旧 pending 输出的运行时读取（`wc_lines`/`reads_count`/`file_size`/`regex_extract`），含通配符生产者输出。警告指出规则、`wildcard.*` 和 `meta.*` 上下文（去重时保持区分）、作者条件、展开具体路径和声明匹配输出的规则（`produced_by`）。Pending 输出和 `produced_by` 匹配域值展开后的**具体实例**输出（样本组、配对、`[[values]]`、scatter），绝非原始模板：仅 `S1` 的 `out/{sample}.txt` 产生 `out/S1.txt`，因此 `out/summary.txt` 既非 pending 也不归因生产者。`!file_exists(...)` 下缺失目标已由不存在满足，绝不提供预创建；相反 `!` 下陈旧 pending 输出读取（如 `!(wc_lines('counts.txt') > 100)`）以 pending-output 措辞报告，说明生产者运行中再生，不提供预创建/`touch` 修复。普通缺失目标变通：规划前预创建正向文件、安排输入使其存在，或用计划期值（`config.*`、`wildcard.*`、`{meta.*}`）替换运行时文件项。运行中实例化时丢弃的运行时 `output_pattern` 使用方以运行时阶段措辞（`during runtime output_pattern instantiation`）发同一警告，`run --json` 携带。运行中产生的 flag 不能重新准入已丢弃实例；无警告时互补孪生规则可能运行时跳过并无输出。规则级 pending 检测也使用具体实例输出。非通配符规则级 `when` 不从计划过滤，绝不发 W047。存在于 stderr 和附加 `plan_warnings` JSON 键（`dry-run --json`、`run --json`） |
++| `W047` | *（通配符/运行时 `output_pattern` 展开警告；`dry-run`/`run` 以结构化 `plan_warnings` 呈现，不是 `lint`/`validate` 诊断。任何展开通配符的命令——`validate`、`lint`、`touch`、`dry-run --samples` 等——也可能打印一次核心 tracing 行，重复展开去重，每次展开最多 100 条不同警告）* 每实例 `when` 条件（`wildcard.<key>` 或 `{meta.<column>}`）因引用尚不能决定的运行时文件原子而被丢弃——典型为 `file_exists('results/reference/.long_contig.flag')`，其 flag 由生产者规则运行中写入；或对陈旧 pending 输出的运行时读取（`wc_lines`/`reads_count`/`file_size`/`regex_extract`/`json_value`），含通配符生产者输出。警告指出规则、`wildcard.*` 和 `meta.*` 上下文（去重时保持区分）、作者条件、展开具体路径和声明匹配输出的规则（`produced_by`）。Pending 输出和 `produced_by` 匹配域值展开后的**具体实例**输出（样本组、配对、`[[values]]`、scatter），绝非原始模板：仅 `S1` 的 `out/{sample}.txt` 产生 `out/S1.txt`，因此 `out/summary.txt` 既非 pending 也不归因生产者。`!file_exists(...)` 下缺失目标已由不存在满足，绝不提供预创建；相反 `!` 下陈旧 pending 输出读取（如 `!(wc_lines('counts.txt') > 100)`）以 pending-output 措辞报告，说明生产者运行中再生，不提供预创建/`touch` 修复。普通缺失目标变通：规划前预创建正向文件、安排输入使其存在，或用计划期值（`config.*`、`wildcard.*`、`{meta.*}`）替换运行时文件项。运行中实例化时丢弃的运行时 `output_pattern` 使用方以运行时阶段措辞（`during runtime output_pattern instantiation`）发同一警告，`run --json` 携带。运行中产生的 flag 不能重新准入已丢弃实例；无警告时互补孪生规则可能运行时跳过并无输出。规则级 pending 检测也使用具体实例输出。非通配符规则级 `when` 不从计划过滤，绝不发 W047。存在于 stderr 和附加 `plan_warnings` JSON 键（`dry-run --json`、`run --json`） |
++| `W048` | `when` 中 `json_value` 畸形（参数不是两个、字段为空、字段以 `/` 开头，或 `~` 不是 `~0` 或 `~1`）——`run`/`dry-run` 在计划期以 “workflow has invalid when conditions” 标题失败 |
+ 
+ Schema 检查码（`S001`–`S007`）来自原始文件 schema pass，经 `oxo-flow lint` 可达（`validate` 只报解析级错误）：`S001` TOML 语法无效，`S002` 缺 `[workflow]`，`S003` 缺工作流名，`S004` `[[rules]]` 畸形，`S005` 规则条目不是表，`S006` 未知顶层段（对照解析器 E017 白名单——文档段绝不标记；解析配置无法保留未知键，因此 S006 是用户实际能触发的 schema 码）。`S007` 在 `[workflow].format_version` 存在但无法识别时警告；`S008` 是秘密扫描警告：原始文件中 token 形状模式（[安全](security.md)）；与整个 S 系列一样，仅经 lint pass 到达用户。
+ 
+diff --git a/docs/guide/src-zh/reference/web-api.md b/docs/guide/src-zh/reference/web-api.md
+index 26fed2b0..2a93c791 100644
+--- a/docs/guide/src-zh/reference/web-api.md
++++ b/docs/guide/src-zh/reference/web-api.md
+@@ -508,7 +508,7 @@ Content-Type: application/json
+ 
+ `execution_plan` 和 `estimated_resources` 从**解析后的**工作流派生，而非仅从 `toml_content` 派生：提供 `include_files` 时，源文件写入 `workflow.oxoflow` 旁，并通过执行器使用的同一 `from_file` 路径加载，然后构建计划。因此 `[[include]]` 贡献的规则——以及基线位于 include 中的规则级 `extends`——会出现在报告的计划和资源估算中。没有暂存源文件时，与以前一样使用单文件解析。暂存 include 贡献的 BioType 违规仍保留稳定的 `400 TYPE_CONTRACT_VIOLATION` 代码。
+ 
+-准入还运行 CLI 的计划期 [E005](glossary.md#diagnostic-codes) 未定义配置门禁：规则引用未定义的 `{config.<key>}`——无论出现在命令、`script`、输入/输出/日志路径、`output_pattern`、`benchmark`、hook、`when` 条件还是环境规范字段中（内联 `environment`、`[env_groups.<name>]`、`[defaults] environment`；issue #1718）——都会在写入任何运行行之前被拒绝，并返回与 CLI `run`/`dry-run` 预检相同的 `400 {"code":"RUN_ERROR","message":"workflow references undefined config variables …"}`。门禁在应用 `config_overrides` **之后**评估**解析后的**配置（include 已合并），因此通过覆盖提供的键（或在 `[config]` 中声明、或由模块默认提供）能满足引用并允许运行——与启动的 CLI 一致，否则 Web 已持久化运行后 CLI 才拒绝。与其他所有准入门禁一样，它失败关闭：不会留下幽灵 `queued` 行或孤立 `runs/<uuid>/` 目录（见下文失败关闭说明）。同一门禁还会拒绝无效的 `when` 条件（E018 裸标识符、W030 格式错误的 `regex_extract(...)`），标题为 `workflow has invalid when conditions — fix before running …`；非数值的 `len(config.<key>)` 比较（W029）仅限 lint，绝不阻止准入。
++准入还运行 CLI 的计划期 [E005](glossary.md#diagnostic-codes) 未定义配置门禁：规则引用未定义的 `{config.<key>}`——无论出现在命令、`script`、输入/输出/日志路径、`output_pattern`、`benchmark`、hook、`when` 条件还是环境规范字段中（内联 `environment`、`[env_groups.<name>]`、`[defaults] environment`；issue #1718）——都会在写入任何运行行之前被拒绝，并返回与 CLI `run`/`dry-run` 预检相同的 `400 {"code":"RUN_ERROR","message":"workflow references undefined config variables …"}`。门禁在应用 `config_overrides` **之后**评估**解析后的**配置（include 已合并），因此通过覆盖提供的键（或在 `[config]` 中声明、或由模块默认提供）能满足引用并允许运行——与启动的 CLI 一致，否则 Web 已持久化运行后 CLI 才拒绝。与其他所有准入门禁一样，它失败关闭：不会留下幽灵 `queued` 行或孤立 `runs/<uuid>/` 目录（见下文失败关闭说明）。同一门禁还会拒绝无效的 `when` 条件（E018 裸标识符、W030 格式错误的 `regex_extract(...)`、W048 格式错误的 `json_value(...)`），标题为 `workflow has invalid when conditions — fix before running …`；非数值的 `len(config.<key>)` 比较（W029）仅限 lint，绝不阻止准入。
+ 
+ 同一准入流程还应用 CLI 计划期 **E024** 门禁：规则在其表面上无法绑定的引擎保留占位符会被拒绝，返回 `400 {"code":"RUN_ERROR","message":"workflow references engine-reserved placeholders with no binding …"}`，且发生在任何运行行写入之前。该谓词与 CLI `run`/`dry-run` 预检使用**相同**的核心检测器（`oxo_flow_core::format::reserved_placeholder_findings`），并像 CLI 一样在解析后的配置上求值。诊断类别包括：没有 `log =` 的 `{log}`/`{log[0]}`（即使声明 `log =`，所有 N > 0 的 `{log[N]}` 也会被拒绝）、没有内存声明的 `{memory}`、位于 transform combine shell 之外的 `{chunks}`，以及没有任何来源可提供的 `{values.<name>}` 引用（没有声明的 `[[values]]` 表、pair/group metadata 列或 `sample`/`group`、`input_groups` 键，或真实使用方上发现的 `output_pattern` 通配符；scatter 变量只绑定其裸形式，`envvars`/字符串参数/`benchmark` 表面绝不接收命名空间展开——应使用无歧义的命名空间形式；没有声明表的裸 `{name}` 保持字面量，因为它可能是合法的 shell 花括号程序）。扫描的表面与执行期门禁一致：shell / 脚本路径 / 生命周期 hooks / `log` / `benchmark`、transform map shell 和 combine shell、仅在 map 路由命令插值该模式（`{input}`、`{input[i]}`、`{input.key}`）时的输入模式、仅在渲染命令使用 `{params.<key>}` 时的字符串参数、每个 `envvars` 值和每个输出路径。fan-out 实际绑定的保留样式名称（`scatter = { variable = "log", … }`、名为 `log` 的 `[[sample_groups]]` metadata 列、`[[values]]` 表）不会被标记——展开记录的逐实例绑定是模型的一部分，且只有规则 fan-out 的**每个**组合都绑定它时才豁免（只在部分 `[[sample_groups]]`/`[[pairs]]` 条目声明的列不豁免）。已记录的 `[engine] strict_placeholders = false` 逃生舱与 CLI 完全一致地生效（允许工作流，启动的 CLI 按字面令牌执行）。例外是输出路径中的裸 `{log}`/`{memory}`/`{chunks}`/`{threads}`/`{effective_threads}`/`{effective_memory_mb}`/`{input}`/`{output}`：输出路径门禁无条件运行，因此即使有逃生舱，准入也会拒绝，运行不会启动。完整范围见 [`validate`](../commands/validate.md)。
+ 
+diff --git a/docs/guide/src-zh/reference/workflow-format.md b/docs/guide/src-zh/reference/workflow-format.md
+index f394008b..886728c9 100644
+--- a/docs/guide/src-zh/reference/workflow-format.md
++++ b/docs/guide/src-zh/reference/workflow-format.md
+@@ -377,7 +377,7 @@ shell = "blastn -db {config.database} -evalue {config.threshold} -query {input}
+ 
+ 引用在任何位置都未定义的 `{config.<key>}` — 即 `[config]`、CLI 覆盖和上述引擎注入键均不存在 — 是 **[E005](glossary.md#diagnostic-codes) 错误**。`run` 和 `dry-run` 在构建 DAG 前于计划时硬失败：`workflow references undefined config variables — fix before running: …`，并列出每个问题规则和字段。扫描覆盖 shell 命令、脚本路径、输入/输出路径、`log`、`benchmark`、`output_pattern`、生命周期钩子、`when` 条件，以及所有环境规范字符串（规则内联环境上的 `environment.conda`、`environment.singularity` 等，以及 `[env_groups.<name>]` / `[defaults] environment` 字段，报告为 `environment: env_group '<name>' singularity references undefined config variable '<key>'`）。此门控独立于执行时占位符门控（`[engine] strict_placeholders`），且**不会**被 `strict_placeholders = false` 或 `OXO_FLOW_STRICT_PLACEHOLDERS=0` 放宽 — 未定义键没有可警告的值，因此运行在规划任何规则前中止。`validate` 和 `lint` 以静态 [E005](glossary.md#diagnostic-codes) 诊断报告同一问题，因此文档推荐的 validate → dry-run → run 路径会首先捕获它。
+ 
+-同一计划期门禁（由 `run`、`dry-run` 和 web 运行准入共享）还会在构建 DAG 之前拒绝无效的 `when` 条件：未识别的裸标识符（E018）或格式错误的 `regex_extract(...)` 调用（W030）会以 `workflow has invalid when conditions — fix before running: …` 标题失败；当至少有一条发现是 E005 时使用上面的未定义配置标题。W029（`len(config.<key>)` 与非数值阈值比较）仅限 lint：门控求值为 false，规则像任何为假的 `when` 一样被剪除，绝不中断计划期。
++同一计划期门禁（由 `run`、`dry-run` 和 web 运行准入共享）还会在构建 DAG 之前拒绝无效的 `when` 条件：未识别的裸标识符（E018）或格式错误的 `regex_extract(...)`（W030）或 `json_value(...)`（W048）调用会以 `workflow has invalid when conditions — fix before running: …` 标题失败；当至少有一条发现是 E005 时使用上面的未定义配置标题。W029（`len(config.<key>)` 与非数值阈值比较）仅限 lint：门控求值为 false，规则像任何为假的 `when` 一样被剪除，绝不中断计划期。
+ 
+ ### CLI {#cli}
+ 
+@@ -628,7 +628,7 @@ memory = "32G"
+ | `resources` | Table | 否 | 完整资源规范（threads、memory、gpu、disk、time_limit、partition、groups） |
+ | `environment` | Table | 否 | 环境规范 |
+ | `transform` | Table | 否 | 统一 scatter-gather 算子（split → map → combine） |
+-| `when` | String | 否 | 条件表达式——为 `false` 时跳过规则。可调用只读运行时函数（`reads_count`、`wc_lines`、`file_size`、`file_exists`、`regex_extract`）检查运行工作目录中的文件；见[数据依赖 `when` 门禁](#data-dependent-when-gates) |
++| `when` | String | 否 | 条件表达式——为 `false` 时跳过规则。可调用只读运行时函数（`reads_count`、`wc_lines`、`file_size`、`file_exists`、`regex_extract`、`json_value`）检查运行工作目录中的文件；见[数据依赖 `when` 门禁](#data-dependent-when-gates) |
+ | `envvars` | Table | 否 | 要注入的环境变量字典 |
+ | `params` | Table | 否 | shell 模板的用户定义参数 |
+ | `pre_exec` | String | 否 | 在主 shell 命令*之前*运行的命令 |
+@@ -1386,13 +1386,13 @@ input = [
+ ]
+ ```
+ 
+-规则因所有可选输入不存在而跳过时，非可选下游也跳过（“blocked by skipped upstream dependency”），而不是在缺文件情况下执行注定失败的 shell。在本地执行器中，自身 `when` 条件在计划期判定为 false 的依赖不受此限：该门禁在阻塞依赖分类之前评估（与 `dry-run` 一致），因此该规则以 `condition evaluated to false` / `skip-when-condition` 跳过，既不被阻塞也不失败。在计划期延迟的运行时读取器门禁（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`）不会判定为 false，仍受阻塞分类约束。
++规则因所有可选输入不存在而跳过时，非可选下游也跳过（“blocked by skipped upstream dependency”），而不是在缺文件情况下执行注定失败的 shell。在本地执行器中，自身 `when` 条件在计划期判定为 false 的依赖不受此限：该门禁在阻塞依赖分类之前评估（与 `dry-run` 一致），因此该规则以 `condition evaluated to false` / `skip-when-condition` 跳过，既不被阻塞也不失败。在计划期延迟的运行时读取器门禁（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value`）不会判定为 false，仍受阻塞分类约束。
+ 
+ 计划期可选分类（`dry-run`、`validate --json`）会感知计划生产者（issue #1667）：如果某个可选输入在磁盘上存在**或**由拓扑计划顺序中更早、将运行或保留输出的规则所声明的输出覆盖（精确路径、glob 输入匹配、受保护 shell glob 声明或目录路径；已展开 `{config.*}`），则该输入可满足。普通 `output` 条目是字面文件路径：`data[1].txt` 或 `data?.txt` 的生产者绝不会声明 `data1.txt`。包含 glob 元字符的普通输入是 shell glob 模式：`input = ["data[1].txt"]` 匹配 `data1.txt`，而不是字面文件名 `data[1].txt`（要匹配字面文件请转义为 `data[[]1].txt`）。语法有效的普通 glob 形状输入不会被 validate/W020 标记为字面缺失路径；匹配与零匹配 glob 遵循与 dry-run/run 相同的 shell-glob 语义，而格式错误的普通 glob（`ref/[abc`、`ref/a**b`，或包含 `/` 的字符类如 `ref/[/]`/`ref/[a/b]`）会一致报告为缺失。`protected_output` 声明也是 DAG 生产者声明——包括 shell glob 形式如 `ref/*.secret`，它们可匹配具体/glob/目录使用方，通过模式重叠匹配重叠的目录过滤器与 glob 输入（`a*`、`ref/a*.secret`），并满足缺失源门禁——因此针对生产者受保护副作用排序的使用方总会得到真实依赖边，且无论规则名或 `priority` 如何，生产者都会先运行；扇出 `protected_output` 模板会使用与就绪度相同的逐实例绑定具体化。该计划期重叠是乐观模式可满足性，而非具体文件证明：声明 `ref/*.secret` 但只写入 `ref/a.secret` 的生产者，可能让重叠的 `b*` 使用方被计划为可运行，而 `run` 会检查实际文件并跳过它；不相交模式仍被拒绝。受保护模式和候选输出会像其他 glob 路径一样规范化 `./`、重复的 `/` 和 `/./`（因此 `./ref/*.secret` 在失败失效、回收和 GC 中保护 `ref/a.secret`），根点拼写如 `[.]` 在重叠包含中会像 `./` 一样规范化，解析为 `..` 的父级拼写会被拒绝，包含 `/` 的字符类会被像其他 glob 组件一样拒绝。只有磁盘上仍然存在的输出才计入保留/最新或新跳过规则；保留的 shell glob 声明会展开为其具体的现存文件，因此存活的同级文件绝不会证明已删除路径。除非记录的非 ancient 输入缺失（清单失效），否则保留/墓碑 `Skipped` 优先于可选缺失输入；`ancient` 输入绝不会使保留规则失效（issue #1668）。被结果为 false 的 `when`、零 scatter 扇出、墓碑删除或自身被可选跳过的生产者不满足使用方，而被跳过可选链阻塞的非可选规则不产出任何输出（#1624），因此由被阻塞规则供给的下游可选规则为 `SkippedOptional`，跳过可选链会传播；dry-run 将被阻塞的非可选规则报告为 `skip`（`skip-blocked-optional-dependency`）。执行器中可选输入门禁先于新鲜度运行，因此已有新鲜输出但可选输入缺失的可选规则仍为 `SkippedOptional` 而非 `skip-fresh`。带模式的 `input = { path = "...", pattern = "..." }` 目录输入（必需或可选）仅当目录包含匹配过滤器的条目（或计划输出匹配它）时才满足；匹配目录条目（包括空子目录）的过滤器算作存在，而没有匹配条目的目录在就绪度、dry-run、validate/W020 以及运行预检/执行器中一致视为缺失。过滤器会展开 `{config.*}`，支持 glob 字符类/范围（`[ab]`、`[0-9]`、`[!a]`）以及类似 `glob::glob` 的字面 `]`/`-` 边界情况，`**` 在文件系统遍历和生产者/重叠匹配器中均递归：`**` 组件匹配任意深度（包括零），因此结尾的 `/**` 既匹配直接文件也匹配嵌套文件，同时要求至少一个组件，以 `/` 结尾的模式匹配目录条目。递归模式会像 `glob::glob` 一样规范化 `./`、重复的 `/` 和 `/./`，字面前缀（包括方括号转义的字面组件如 `qc[[]1]`）会将遍历剪枝到其自身子树；会解析为 `..` 的方括号转义拼写（`[.][.]`、`[.].`、`.[.]`）不遍历父目录（只有原始的 `..` 组件才会）。目录输入的路径拼写会为声明路径和字面生产者输出规范化 `.`/`./`、重复的 `/` 和 `/./`；相对根目录输入只匹配严格位于其下的相对输出，空展开输入（例如 `{config.extra}` 默认为 `""`）不贡献边或缺失源要求。递归遍历会跟随符号链接目录并进行祖先链循环检测——不同别名各自枚举，同时循环会终止；字面根通过循环别名解析到词法祖先的模式（例如 `b/loop/**/*.txt` 且 `b/loop -> ..`）会被完全排除而不是遍历。它会带警告（按路径去重，范围为进程生命周期；每个 CLI 命令都是独立进程）跳过不可读的子子树以使可读匹配保留；不可读的字面根不产生任何匹配（快照/收集会报告根读取错误），而非递归模式保留 `glob::glob` 的 stat 语义，因此 `*/` 可以匹配递归 `**/` 跳过的不可读子目录。非递归模式中匹配到的不可读子目录会在清单收集时被跳过，而可读匹配仍会被记录。未过滤目录输入遵循快照分支语义：真实目录必须可列举，指向目录且可 stat 的符号链接按单个条目接受，在普通文件上声明的 `FilePatterns::Dir` 会被一致视为缺失/被跳过；可列举但不可遍历的目录（例如模式 `400`）仍视为存在，会带警告跳过无法 stat 的子项，并可能记录空清单或不完整清单（尽力而为的变更跟踪）。它排除悬空符号链接和非 UTF-8 名称，使它们绝不会被计为存在（包括未过滤的目录扫描（未过滤的 `FilePatterns::Dir` 清单也会跟踪不可读子项下的可读文件））；格式错误的过滤器如 `[abc`、`a**b`，或包含 `/` 的字符类（`ref/[/]`、`ref/[a/b]`）不匹配任何内容，并在 dry-run、validate、就绪度和 run 中一致不可解析。包含 glob 元字符的固定目录名（如 `qc[1]`）按字面匹配，包括没有 `pattern` 的 `FilePatterns::Dir`（其内容仍记录在输入清单中，缺失则为缺失源）。`validate --json` 会只读且静默地读取默认检查点以实现与 dry-run 的墓碑/保留输出一致性。因此对于具体计划生产者，干净树预览与 `run` 一致：若更早计划规则将写入某可选规则的输入，该可选规则会被计划运行，而不是 `skip-optional-inputs`。受保护 glob 重叠是已记录的例外——乐观模式重叠可能计划一个重叠的可选使用方，而 `run` 因其生产者的具体文件不匹配而跳过它。
+ 
+ 没有必需规则依赖时，跳过的可选规则**不是**失败：运行成功并将该规则计为 skipped。但若**必需**（默认 `required = true`）非可选下游因可选上游缺输入跳过而被阻塞——直接或经由中间阻塞规则（包括标为 `required = false` 者）——运行失败，而不是在下游声明输出缺失时报告 `completed`。退出码非零，`--json` 报告 `status: "failed"`，每条阻塞必需规则在 `results.failed`（和 `results.blocked`）中，失败摘要同时指出阻塞规则、被跳过可选上游及跳过原因。`dry-run` 镜像此判定：计划不可运行，`blocked` 携带 `code: "OPTIONAL_DEPENDENCY"` / `kind: "optional_dependency"` 条目，指出被阻塞的必需规则（`rule`）、直接跳过的上游依赖（`dependency`）、根层跳过的可选生产者（`optional_upstream`）、其 `missing` 输入、`message` 和 `suggestion`。可选依赖和 `required = false` 依赖不会使计划不可运行。阻塞规则在检查点中持久为 failed，使 `status` 和 `resume` 看到不完整状态；日后输入满足可选生产者后运行正常。要让下游保持 best-effort，可声明 `required = false`（阻塞被报告但退出 0——注意该 best-effort 规则下游的必需规则仍阻塞并失败）；让下游可选（或用 `when` 门禁，使规则先评估自身门禁——在本地执行器中，门禁在计划期判定为 false 的依赖在 `dry-run` 和 `run` 中都会在阻塞依赖分类之前被该门禁跳过；在计划期延迟的运行时读取器条件仍受阻塞检查约束，且 `run --profile` 会从提交中剪除计划期门禁关闭的规则）以评估自身输入或被修剪；给 `optional = "any"` 规则无条件 fallback 输入以仍生产输出；或仅在可选输出存在时消费它。
+ 
+-在**本地执行器**中，自身 `when` 条件在计划期判定为 false 的依赖会在阻塞依赖分类之前被该门禁跳过：`dry-run` 将其报告为 `skip / when condition false`（绝不会是 `BlockedOptionalDependency`），`run` 仅将其计入跳过（绝不会计入 `results.failed` 或 `results.blocked`），且它既不会使运行失败，也不会使计划不可运行——即使可选生产者上游被跳过或中间规则被阻塞。该优先级对必需、`required = false` 和可选依赖同样适用，并与本地执行器一致——门禁一旦判定，执行器会在可选输入和阻塞处理之前评估 `when`。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`）届时不会判定为 false：预览和本地 `run` 在可选上游被跳过时仍将必需依赖归类为阻塞，因为阻塞分类先于执行器的运行时门禁。在 `run --profile` 集群路径上，计划期门禁关闭的规则会从提交中剪除并从集群结果计数中省略（不计为跳过），且驱动器的阻塞传播先于派发时运行时 `when` 门禁运行，因此失败上游下游的运行时 false 规则在那里可能被记录为阻塞。
++在**本地执行器**中，自身 `when` 条件在计划期判定为 false 的依赖会在阻塞依赖分类之前被该门禁跳过：`dry-run` 将其报告为 `skip / when condition false`（绝不会是 `BlockedOptionalDependency`），`run` 仅将其计入跳过（绝不会计入 `results.failed` 或 `results.blocked`），且它既不会使运行失败，也不会使计划不可运行——即使可选生产者上游被跳过或中间规则被阻塞。该优先级对必需、`required = false` 和可选依赖同样适用，并与本地执行器一致——门禁一旦判定，执行器会在可选输入和阻塞处理之前评估 `when`。在计划期延迟的运行时读取器条件（对缺失或 pending 文件调用 `reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value`）届时不会判定为 false：预览和本地 `run` 在可选上游被跳过时仍将必需依赖归类为阻塞，因为阻塞分类先于执行器的运行时门禁。在 `run --profile` 集群路径上，计划期门禁关闭的规则会从提交中剪除并从集群结果计数中省略（不计为跳过），且驱动器的阻塞传播先于派发时运行时 `when` 门禁运行，因此失败上游下游的运行时 false 规则在那里可能被记录为阻塞。
+ 
+ 此跳过可选输入、阻塞记账和必需失败判定是**本地执行器**契约：`run --profile`（集群驱动）不运行本地 `optional_inputs_missing` 门禁，集群作业遵循调度器自身状态语义。
+ 
+@@ -2259,6 +2259,7 @@ shell = "fastqc {input[0]} -o qc/"
+ | `file_exists("path")` | `file_exists("panel.bed")` | 文件存在性测试。相对路径相对于**工作流根目录**（工作流文件所在目录）解析，而不是进程工作目录；所有求值位置（计划期、执行期复查、配置变更分析）都使用同一解析方式。在逐实例谓词（`wildcard.<key>` / `{meta.<column>}`）中，它会在**计划期**求值——构建 DAG 时实例集合已固定，因此运行中途生成的文件不能裁剪实例。当逐实例规则的 `file_exists` 目标缺失（或运行期读取器只看到陈旧待定输出）而使实例被丢弃时，发出 `W047` 警告，指出规则、`wildcard.*`/`{meta.*}` 上下文、条件、展开后的具体缺失路径和生产者归属——只有正向、非待定的缺失目标会提供预创建建议（`!` 下的缺失目标已经满足，因此省略）；待定输出匹配已展开的具体实例路径（不是原始模板），包括 `!` 下的陈旧待定读取也以待定输出措辞（而非预创建措辞）警告；运行时 `output_pattern` 使用方使用运行期措辞，`dry-run --json`/`run --json` 在 `plan_warnings` 中暴露这些发现。不含通配符的规则级 `when` 不会在计划期过滤，也不会发出 W047。规避方式：在规划前预创建正向缺失路径，安排输入使其在门控求值时存在，或改用计划期值（`{meta.*}`/`config.*`）或执行期 `config` 门控 |
+ | `reads_count("path")` / `wc_lines("path")` / `file_size("path")` | `reads_count('trimmed/{sample}.fq.gz') > config.min_reads` | 数据相关门控 — 执行时统计 FASTQ 记录（4 行记录，纯文本或 `.gz`）、解压后内容的文本行数（纯文本或 `.gz`），或 **运行工作目录**中的文件字节数。参见[数据相关 `when` 门控](#data-dependent-when-gates) |
+ | `regex_extract("path", "pattern", group?)` | `regex_extract('alignment/{sample}.flagstat', '(\\d+) \\+ \\d+ mapped', 1) > config.min_mapped_reads` | 数据相关门控 — 从文本报告首次正则匹配中解析数字。`group` 默认为 0（整个匹配，此时模式必须匹配裸数字）；使用组 1 及以上可提取嵌入周围文本的数字（samtools flagstat 的 mapped 计数、bcftools-stats 记录数）。捕获文本必须可解析为整数或有限小数（`92.7`、`1.5e-3`）；执行时缺文件、无匹配或非数字捕获均失败关闭。捕获数字与 `len(...)` 采用相同的数值阈值——数字字面量（裸写或带引号）、数值型 `config.<key>`，或逐实例 `wildcard.<key>` / `{meta.<column>}` 值。调用格式错误（元数错误、组非数字、模式无法编译）会被 `lint` 标记为 W030，并在计划期使 `run`/`dry-run` 失败 |
++| `json_value("path", "field")` | `json_value('qc/{sample}.json', 'summary/after_filtering/total_reads') > config.min_reads` | 数据相关门控 — JSON 报告中的一个数字。字段是去掉开头斜杠的 JSON Pointer：各层级以斜杠分隔，列表项从 0 计数。执行时缺文件、缺字段、JSON 损坏以及非数字值均失败关闭。参见[数据相关 `when` 门控](#data-dependent-when-gates)。格式错误的调用会被 `lint` 标记为 W048，并在计划期使 `run`/`dry-run` 失败 |
+ | `wildcard.<key> == "value"` | `wildcard.control != ""` | 逐实例通配符比较（`pair_id`、`experiment`、`control`、`tumor`、`normal`、`experiment_type`、`tumor_type`、`group`、`sample`，以及 `[[pairs]]` / `[[sample_groups]]` 上声明的任意 `metadata` 键、`[[values]]` 表名和规则自身的 `scatter.variable`）— 配对/组/值实例在 DAG 构建时按每个展开组合过滤（不匹配的实例绝不进入 DAG，类似 snakemake 的 morphing）；规则自身的 `scatter.variable` 在该过滤之后绑定，因此不匹配的 scatter 实例留在 DAG 中，并在计划和执行时报告为 `skip-when-condition` / 被跳过，而不是在展开时被丢弃（包括同时按配对/组/值扇出的规则）。运行时读取器路径在计划和执行时基于运行工作目录解析，或在未知工作目录时延迟 |
+ | `{meta.<column>} == "value"` | `{meta.endedness} == 'SE'` | 逐实例样本元数据比较（参见[样本元数据](#sample-metadata-metadata_file)）— 计划时按实例固化并求值；门控为 false 的实例绝不进入 DAG。比较或 `len(...)` 操作数中缺少行或列时渲染为 `''`（关闭门控） |
+ | `!<expr>` | `!config.skip` | 逻辑非 |
+@@ -2266,7 +2267,7 @@ shell = "fastqc {input[0]} -o qc/"
+ | `<expr> \|\| <expr>` | `config.wgs \|\| config.wes` | 逻辑或 |
+ | `(<expr>)` | `(config.a && config.b) \|\| config.c` | 分组 |
+ 
+-任何其他标记 — 如 `params_mode` 这样的裸标识符，或未知函数调用 — 都是验证**错误**（E018）。E018 仍会标记裸标识符，但求值器不再把无法识别的原子视为 true：它无法解码的原子会失败关闭（条件求值为 false，规则不运行），因此拼写错误的条件门控会在 validate/lint 阶段被发现，而不是静默运行。配置键请引用为 `config.<key>`，或使用带引号字面量、`{...}` 占位符或内置函数之一。E018 和 W030 会在计划期（以及 web 运行准入）以 `workflow has invalid when conditions — fix before running: …` 标题使 `run` 和 `dry-run` 失败，因此拼写错误的条件会在规划任何规则之前被捕获。
++任何其他标记 — 如 `params_mode` 这样的裸标识符，或未知函数调用 — 都是验证**错误**（E018）。E018 仍会标记裸标识符，但求值器不再把无法识别的原子视为 true：它无法解码的原子会失败关闭（条件求值为 false，规则不运行），因此拼写错误的条件门控会在 validate/lint 阶段被发现，而不是静默运行。配置键请引用为 `config.<key>`，或使用带引号字面量、`{...}` 占位符或内置函数之一。E018、W030 和 W048 会在计划期（以及 web 运行准入）以 `workflow has invalid when conditions — fix before running: …` 标题使 `run` 和 `dry-run` 失败，因此拼写错误的条件会在规划任何规则之前被捕获。
+ 
+ 带花括号的操作数形式 `{config.<key>}` 与 `{wildcard.<key>}` 被接受（issue #1717）：可作为任一侧的比较操作数（`{config.mode} == 'b'`、`'y' == {config.mode}`）、`len(...)` 的参数（`len({config.samples}) > 0`），或整个真值项 — 单独出现、`!` 之后、括号内，或与 `&&`/`||` 组合（如 `{config.run_qc}`、`!{wildcard.feature}`）；它们不会触发 E018。比较两侧的操作数按对称方式解码：`{config.<key>}`、`config.<key>`、`{wildcard.<key>}`、`wildcard.<key>`、带引号字面量以及裸数字/`true`/`false` 均可出现在任意一侧（`'y' == {config.mode}`、`true == {config.off}`、`2 == len(...)`）；带引号的 `'{config.mode}'` 始终是字符串字面量。支持 config 对 config、config/wildcard 对 wildcard 的比较（config 按类型比较 — 布尔、数字（整数与浮点可互比）、字符串；wildcard 按数字优先的字符串比较），缺失或未绑定的操作数会使该比较对**每种**运算符（包括 `!=`）都为 false。`len(...)`、`regex_extract(...)` 和运行时读取器中的数值阈值接受数字字面量（整数或小数，裸写或带引号）、数值型 `config.<key>` 值，以及逐实例 `wildcard.<key>` / `{meta.<column>}` 值。未识别的原子、格式错误的标记，或与非数值阈值的比较（包括 `len(...)`、`regex_extract(...)` 和运行时读取器）会失败关闭（求值为 false — 规则不运行；非数值的 `len(config.<key>)` 阈值同时是 lint 警告 W029）；仍含有未展开 `{...}` 占位符的条件（例如没有展开上下文的逐实例 `{sample}`）保持存活（保守求值为 true）。花括号内的空白被容忍。在逐实例扇出（`pairs`/`groups`/`values`）中，带花括号或裸写的 `wildcard.<key>` 操作数与裸形式一样按实例固化。
+ 
+@@ -2274,7 +2275,7 @@ shell = "fastqc {input[0]} -o qc/"
+ 
+ ### 数据相关 `when` 门控 {#data-dependent-when-gates}
+ 
+-运行时函数 `reads_count(path)`、`wc_lines(path)`、`file_size(path)` 和 `regex_extract(path, pattern, group?)` 可让 `when` 门控检查同一运行中较早生成的文件 — 例如在裁剪后的 FASTQ 记录过少时跳过该样本的变异检测：
++运行时函数 `reads_count(path)`、`wc_lines(path)`、`file_size(path)`、`regex_extract(path, pattern, group?)` 和 `json_value(path, field)` 可让 `when` 门控检查同一运行中较早生成的文件 — 例如在裁剪后的 FASTQ 记录过少时跳过该样本的变异检测：
+ 
+ ```toml
+ [[rules]]
+@@ -2290,6 +2291,7 @@ shell = "caller --input {input[0]} --output {output[0]}"
+ - **逐实例谓词中的 `file_exists`** — `wildcard.<key>` / `{meta.<column>}` 条件在计划时决定（构建 DAG 时实例集固定），且 `file_exists` 是当场决定的计划时原子，而非延迟读取器。当正向缺失目标（或运行时读取器读到陈旧待定输出，包括通配符化的生产者输出）关闭此类逐实例门控时，展开会发出 **W047**，指出规则、`wildcard.*`/`{meta.*}` 上下文和值、条件、展开后的具体缺失路径及生产者归属。待定路径和 `produced_by` 使用按域值（样本组、配对、`[[values]]`、scatter）展开的具体实例输出，绝不使用原始模板：仅有 `S1` 时，`out/{sample}.txt` 实例化为 `out/S1.txt`，不会将 `out/summary.txt` 标为待定或归因于生产者。`!file_exists(...)` 下的缺失目标既不报告也不提供预创建，因为缺失已满足取反；相反，在取反的运行时读取器下读取陈旧待定输出（例如 `!(wc_lines('counts.txt') > 100)`）会以非预创建的待定输出措辞报告。规则级待定检测同样使用具体实例输出。运行时 `output_pattern` 实例化以运行时阶段措辞发出相同警告，且 `run --json` 包含它。`dry-run --json` 和 `run --json` 在 `plan_warnings` 下暴露这些记录；重复展开会对相同警告去重，每次展开最多 100 条不同警告。其他展开通配符的命令（`validate`、`lint`、`touch`）运行时也可能出现一次 `tracing::warn!` 行。非通配符的规则级 `when` 不会从计划中丢弃，也绝不发出 W047（参见[条件规则](../how-to/conditional-rules.md)）。
+ - **格式** — `reads_count` 统计纯文本或 gzip 文件中的 4 行 FASTQ 记录（记录数截断 — 末尾部分记录不计入）；`wc_lines` 流式统计纯文本或 gzip 文件**解压后**内容的行数（与 `reads_count` 相同的 `.gz` 检测）；`file_size` 返回字节长度。这些函数暂不支持 BAM/CRAM 输入（需要 BGZF 解析器，而非行数运算）。
+ - **正则提取** — `regex_extract(path, pattern, group?)` 读取整个文件（纯文本或 `.gz`，最多 16 MiB）并取**首次**正则匹配；捕获文本（默认组 `0` 为整个匹配，或显式捕获组）必须可解析为整数或有限小数（`92.7`、`1.5e-3`）。匹配按行进行（自动应用 `(?m)`），因此 `^` 和 `$` 按行锚定。模式 `{}` 量词、`[]` 字符类或带引号参数内的逗号不会拆分参数。带引号模式内的括号 — 捕获组和 `\(` / `\)` 等转义字面量 — 绝不影响 `when` 分组或运算符拆分。提取值与数值阈值——数字字面量（裸写或带引号）、数值型 `config.*` 值，或逐实例 `wildcard.*` / `{meta.<column>}` 值——的比较方式与计数函数完全相同；小数阈值按原值使用，绝不取整。非数值阈值失败关闭；对 `len(config.<key>)` 还会被标记为 W029。
++- **JSON 字段** — `json_value(path, field)` 读取 JSON 报告（纯文本或 `.gz`，最多 16 MiB）中的一个数字。字段给出到达该值的路径，各层级以斜杠分隔：`auc`、`summary/after_filtering/total_reads`、`samples/0/depth`（列表项从 0 计数）。它是去掉开头斜杠的 JSON Pointer（RFC 6901），因此名称中的斜杠写作 `~1`，波浪号写作 `~0`；点号无需转义。通配符在路径中展开，在字段中不展开。值必须是数字，或内容为数字的文本（`"92.7"`）。整数精确比较；绝对值达到 2^63 的数字无法容纳，也不会被取整。此类数字、布尔值、其他文本、`null`、列表、表、缺失字段以及损坏的 JSON（`NaN` 不是 JSON）都会使比较对每种运算符（包括 `!=`）为 false。对 JSON 应优先使用它而非 `regex_extract`：模式的首次匹配取决于字段顺序。格式错误的调用会被标记为 W048。
+ - **变化跟踪** — 记录的判定参与配置变化重放：改变此类门控引用的阈值（如 `config.min_reads`）只会重新求值判定实际翻转的实例，已完成且未变化的实例豁免。
+ - **检查点记账** — 判定存储在检查点的 `when_verdicts` 映射中。求值为 `false` 的门控是跳过，而非失败：规则绝不进入 `failed_rules`（陈旧条目会被修剪），`status` 在 *Skipped (when condition false)* 下报告（`--json` 中为 `skipped_by_when`），`report --r-data` 以 `skipped_by_when` 写入 `metrics.tsv`。
+ - **范围** — 只有 `when` 字符串可调用这些函数；`shell`、`input` 和 `output` 不能在计划时读取文件系统。
+diff --git a/docs/guide/src/commands/dry-run.md b/docs/guide/src/commands/dry-run.md
+index 5a9bc95b..23019115 100644
+--- a/docs/guide/src/commands/dry-run.md
++++ b/docs/guide/src/commands/dry-run.md
+@@ -425,7 +425,7 @@ here and in local `run`), so the rule is reported as
+ `skip / when condition false` (`skip-when-condition`) and the plan stays
+ runnable even when an optional upstream skipped or an intermediate was blocked.
+ A runtime-reader condition that defers at plan time (`reads_count`/`wc_lines`/
+-`file_size`/`regex_extract` over missing or pending files) is not decided
++`file_size`/`regex_extract`/`json_value` over missing or pending files) is not decided
+ false and remains subject to blocked classification; `run --profile` prunes
+ plan-time gated-off rules from submission rather than counting them skipped.
+ 
+@@ -929,7 +929,7 @@ Pre-plan failures include the shared plan-time gates, so dry-run and
+ `run` refuse the same workflows with the same words: an undefined
+ `{config.<key>}` ([E005](../reference/glossary.md#diagnostic-codes), never softened), an
+ invalid `when` condition (E018 bare identifier, W030 malformed
+-`regex_extract(...)`; header `workflow has invalid when conditions — fix
++`regex_extract(...)`, W048 malformed `json_value(...)`; header `workflow has invalid when conditions — fix
+ before running: …`), and an engine-reserved placeholder the rule declares
+ nothing for — `{log}`/`{log[0]}` without `log =`,
+ `{memory}` without memory, `{chunks}` outside a transform combine shell,
+diff --git a/docs/guide/src/commands/run.md b/docs/guide/src/commands/run.md
+index 366cf510..9f3f8472 100644
+--- a/docs/guide/src/commands/run.md
++++ b/docs/guide/src/commands/run.md
+@@ -1196,8 +1196,8 @@ to warn about, so the run aborts before the DAG is built. `validate` and
+ documented validate → dry-run → run path catches it first.
+ 
+ The same plan-time gate also rejects invalid `when` conditions — an
+-unrecognized bare identifier (E018) or a malformed `regex_extract(...)` call
+-(W030) — under the header `workflow has invalid when conditions — fix before
++unrecognized bare identifier (E018) or a malformed `regex_extract(...)`
++(W030) or `json_value(...)` (W048) call — under the header `workflow has invalid when conditions — fix before
+ running: …`, while a non-numeric `len(config.<key>)` comparison (W029) is
+ lint-only: the gate evaluates false and the rule is skipped normally.
+ 
+@@ -1941,7 +1941,7 @@ blocked-dependency classification for plan-time-decided false conditions: a
+ upstream skips by its own condition and is never counted in `failed` or
+ `blocked`, matching the `dry-run` `skip-when-condition` verdict. Runtime-reader
+ conditions that defer at plan time (`reads_count`/`wc_lines`/`file_size`/
+-`regex_extract` over missing or pending files) are not decided false and
++`regex_extract`/`json_value` over missing or pending files) are not decided false and
+ cannot bypass blocked classification. On `run --profile`, plan-time
+ gated-off rules are pruned from submission (omitted from cluster result counts
+ rather than skipped), and blocked propagation runs before the dispatch-time
+diff --git a/docs/guide/src/commands/validate.md b/docs/guide/src/commands/validate.md
+index 314088cc..5a8d40f1 100644
+--- a/docs/guide/src/commands/validate.md
++++ b/docs/guide/src/commands/validate.md
+@@ -315,8 +315,8 @@ data-inspecting advisories `SCI-REF-NAMING` / `SCI-BAM-M5` /
+ `SCI-COUNTS-INT` / `SCI-DB-LOAD` (local evidence; see below). Errors —
+ including [E005](../reference/glossary.md#diagnostic-codes) undefined config
+ variables and [E018](../reference/glossary.md#diagnostic-codes) bare `when`
+-identifiers — are always reported; `W030` (malformed `regex_extract`) is a
+-`lint` warning that also fails `run`/`dry-run` at plan time. The full
++identifiers — are always reported; `W030` (malformed `regex_extract`) and
++`W048` (malformed `json_value`) are `lint` warnings that also fail `run`/`dry-run` at plan time. The full
+ best-practice sweep remains [`lint`](lint.md)'s job, and the `warnings` array
+ carries only runnability warnings and the non-blocking data advisories. At
+ run time the corresponding
+diff --git a/docs/guide/src/how-to/conditional-rules.md b/docs/guide/src/how-to/conditional-rules.md
+index 902c1687..24659f60 100644
+--- a/docs/guide/src/how-to/conditional-rules.md
++++ b/docs/guide/src/how-to/conditional-rules.md
+@@ -58,7 +58,7 @@ paths pass through unchanged.
+ ### Data-dependent gates (runtime functions)
+ 
+ `when` can also inspect files produced earlier in the same run — the gate
+-becomes data-dependent. Six read-only functions are
++becomes data-dependent. Seven read-only functions are
+ available in `when` strings:
+ 
+ | Function | Reads | Returns |
+@@ -68,6 +68,7 @@ available in `when` strings:
+ | `wc_lines(path)` | any text file (plain or `.gz`) | line count of the decompressed content |
+ | `file_size(path)` | any file | size in bytes |
+ | `regex_extract(path, pattern, group?)` | any text file | number parsed from the first regex match, an integer or a decimal such as `92.7` (group defaults to 0 = whole match; the captured text must be a number) |
++| `json_value(path, field)` | a JSON file (plain or `.gz`) | the number at `field`, with a slash between the levels: `auc`, `summary/after_filtering/total_reads`, `samples/0/depth` ([details](../reference/workflow-format.md#data-dependent-when-gates)) |
+ | `file_exists(path)` | — | truth probe — `true` only when the path exists (don't write `== 1`) |
+ 
+ ```toml
+@@ -179,8 +180,8 @@ Notes:
+ **Runtime file probes and runtime readers in per-instance conditions (`W047`).** A per-instance
+ condition that mixes a `wildcard.<key>` (or `{meta.<column>}`) predicate with
+ a runtime file atom such as `file_exists('results/reference/.long_contig.flag')`
+-or a runtime reader (`wc_lines`, `reads_count`, `file_size`, `regex_extract`)
+-is still decided at DAG build time for pair/group/`[[values]]` fan-out (the
++or a runtime reader (`wc_lines`, `reads_count`, `file_size`, `regex_extract`,
++`json_value`) is still decided at DAG build time for pair/group/`[[values]]` fan-out (the
+ `wildcard.`/`{meta.}` rule). On a
+ fresh workdir the flag a producer rule writes during the run does not exist
+ yet, so the plan-time verdict is false and that instance never enters the
+@@ -282,8 +283,8 @@ a numeric `config.<key>` value, or a per-instance `wildcard.<key>` /
+ `{meta.<column>}` value. A non-numeric threshold (for example `'few'`) fails
+ closed and is flagged by `lint` as W029; it does not abort the run — the rule
+ is simply skipped like any other false `when`. The same threshold forms apply
+-to `regex_extract(...)`, `reads_count(...)`, `wc_lines(...)`, and
+-`file_size(...)`.
++to `regex_extract(...)`, `json_value(...)`, `reads_count(...)`,
++`wc_lines(...)`, and `file_size(...)`.
+ 
+ ### Logical operators
+ 
+diff --git a/docs/guide/src/reference/glossary.md b/docs/guide/src/reference/glossary.md
+index c9bf17f1..7377e756 100644
+--- a/docs/guide/src/reference/glossary.md
++++ b/docs/guide/src/reference/glossary.md
+@@ -783,7 +783,8 @@ for the field semantics.
+ | `W044` | *(info; emitted by `lint`)* A rule declares `resources.gpu` or `resources.gpu_spec.count > 0`. GPU is not a local scheduling constraint by default — the local executor treats the declaration as metadata, does not gate dispatch on it, and does not serialize GPU rules (the local executor also warns at rule start). Advisory only, so `lint --strict` does not fail cluster-targeted workflows. Local enforcement is opt-in: `--max-gpus N` / `OXO_FLOW_MAX_GPUS=N` enables a capacity-level pool (demand `max(gpu, gpu_spec.count)`, reservation `min(demand, N)`; an explicit `--max-gpus 0` overrides the env), or declare a `[resource_groups.<pool>]` pool and consume it through `resources.groups`. Cluster mapping is per backend: SLURM/PBS/SGE prefer `gpu_spec` when present (falling back to `resources.gpu`); LSF reads `resources.gpu` only (a `gpu_spec`-only rule warns and renders no directive); Kubernetes/AWS Batch prefer `resources.gpu` (falling back to `gpu_spec.count`); GCP Batch and Tencent Batch do not map GPU |
+ | `W045` | *(emitted by `lint`)* A rule's declared `script` file does not exist — the rule fails deterministically at execution. The lint mirror of `E025` (same shared resolver, same `{config.*}` expansion, same dynamic/`scratch` skips); `validate` reports the same condition as the hard error |
+ | `W046` | *(emitted by `validate` and Web `POST /api/pipelines/validate` in `warnings[]`, by `lint` when given the workflow directory, by `dry-run` as stderr `Output symlink warnings:` + JSON `output_symlink_warnings[]`, and as a runtime warning at local rule completion/reuse and cluster plan reuse/settle/adoption)* A concrete declared output path that already exists under the workflow/workdir base is a symlink whose target is absolute or contains `..` (and whose path is lexically contained — absolute/`..` output paths are never inspected for W046 and are left to the format diagnostics: `lint` reports W017 for absolute outputs and E009 for `..` outputs; `validate` reports E009 for `..` but does not surface W017; `dry-run` emits neither; intermediate symlinks are not traversed). Local CLI/Slurm verification follows the link only when the target exists — a dangling target fails as a missing declared output — but transferred result trees (bundle extraction, `oxo-flow pull`, Web remote cluster pulls) reject absolute/`..` symlink targets and fail the whole extraction, and Web file serving / directory zip downloads never follow symlinks. Relative in-tree targets without `..` pass archive extraction verbatim but are still not served or downloaded by the Web API. Preflight surfaces skip wildcard/`output_pattern` templates (for example `results/{sample}.bam`) and `scratch = true` rules; a fresh run's runtime-created symlink cannot be known before the rule executes, so the extraction/serving boundary reports it with the offending member, target, policy, and remediation (`415 NOT_REGULAR_FILE` on the Web files API). Repair by writing the declared output as a regular file (copy or reflink the target), or — if only archive transfer matters — a relative in-tree symlink with no `..` component. See [Symlink outputs policy](../how-to/run-on-cluster.md#symlink-outputs-policy) |
+-| `W047` | *(warning from wildcard / runtime `output_pattern` expansion; surfaced as structured `plan_warnings` by `dry-run`/`run`, not a `lint`/`validate` diagnostic. The core tracing line may also be printed once by any command that expands wildcards — `validate`, `lint`, `touch`, `dry-run --samples`, etc. — with repeated expansions deduplicated and each expansion capped at 100 distinct warnings)* A per-instance `when` condition (`wildcard.<key>` or `{meta.<column>}`) was dropped because it references a runtime file atom that cannot be decided yet — typically `file_exists('results/reference/.long_contig.flag')` whose flag a producer rule writes during the run, or a runtime reader (`wc_lines`/`reads_count`/`file_size`/`regex_extract`) over a stale pending output (including a wildcarded producer output). The warning names the rule, `wildcard.*` context and `meta.*` context (both kept distinct for deduplication), authored condition, expanded concrete path(s), and any rule declaring a matching output (`produced_by`). Pending outputs and `produced_by` match CONCRETE instantiated instance outputs expanded over the domain values (sample groups, pairs, `[[values]]`, scatter), never raw templates: `out/{sample}.txt` with only `S1` produces `out/S1.txt`, so `out/summary.txt` is neither pending nor attributed to the producer. A missing target under `!file_exists(...)` is already satisfied by its absence and is never offered for pre-creation; by contrast a stale pending output read under `!` (for example `!(wc_lines('counts.txt') > 100)`) is reported with pending-output wording explaining that a producer regenerates it during the run — no pre-create/`touch` remediation is offered for pending outputs. Workaround for ordinary missing targets: pre-create the positive file before planning, arrange inputs so it exists, or replace the runtime file term with plan-time values (`config.*`, `wildcard.*`, `{meta.*}`). A runtime `output_pattern` consumer dropped during mid-run instantiation emits the same warning with runtime-phase wording (`during runtime output_pattern instantiation`), and `run --json` carries it. A flag produced during the run cannot re-admit a dropped instance; without the warning the complementary twin may skip at runtime and leave no output. Rule-level pending detection uses concrete instance outputs too. A non-wildcard rule-level `when` is not filtered from the plan and never emits W047. Present on stderr and in the additive `plan_warnings` JSON key (`dry-run --json`, `run --json`) |
++| `W047` | *(warning from wildcard / runtime `output_pattern` expansion; surfaced as structured `plan_warnings` by `dry-run`/`run`, not a `lint`/`validate` diagnostic. The core tracing line may also be printed once by any command that expands wildcards — `validate`, `lint`, `touch`, `dry-run --samples`, etc. — with repeated expansions deduplicated and each expansion capped at 100 distinct warnings)* A per-instance `when` condition (`wildcard.<key>` or `{meta.<column>}`) was dropped because it references a runtime file atom that cannot be decided yet — typically `file_exists('results/reference/.long_contig.flag')` whose flag a producer rule writes during the run, or a runtime reader (`wc_lines`/`reads_count`/`file_size`/`regex_extract`/`json_value`) over a stale pending output (including a wildcarded producer output). The warning names the rule, `wildcard.*` context and `meta.*` context (both kept distinct for deduplication), authored condition, expanded concrete path(s), and any rule declaring a matching output (`produced_by`). Pending outputs and `produced_by` match CONCRETE instantiated instance outputs expanded over the domain values (sample groups, pairs, `[[values]]`, scatter), never raw templates: `out/{sample}.txt` with only `S1` produces `out/S1.txt`, so `out/summary.txt` is neither pending nor attributed to the producer. A missing target under `!file_exists(...)` is already satisfied by its absence and is never offered for pre-creation; by contrast a stale pending output read under `!` (for example `!(wc_lines('counts.txt') > 100)`) is reported with pending-output wording explaining that a producer regenerates it during the run — no pre-create/`touch` remediation is offered for pending outputs. Workaround for ordinary missing targets: pre-create the positive file before planning, arrange inputs so it exists, or replace the runtime file term with plan-time values (`config.*`, `wildcard.*`, `{meta.*}`). A runtime `output_pattern` consumer dropped during mid-run instantiation emits the same warning with runtime-phase wording (`during runtime output_pattern instantiation`), and `run --json` carries it. A flag produced during the run cannot re-admit a dropped instance; without the warning the complementary twin may skip at runtime and leave no output. Rule-level pending detection uses concrete instance outputs too. A non-wildcard rule-level `when` is not filtered from the plan and never emits W047. Present on stderr and in the additive `plan_warnings` JSON key (`dry-run --json`, `run --json`) |
++| `W048` | Malformed `json_value` in a `when` condition (not two arguments, an empty field, a field with a leading `/`, or a `~` that is not `~0` or `~1`) — `run`/`dry-run` fail at plan time under the "workflow has invalid when conditions" header |
+ 
+ Schema-check codes (`S001`–`S007`) come from the raw-file schema pass,
+ reachable through `oxo-flow lint` (not `validate`, which reports only
+diff --git a/docs/guide/src/reference/web-api.md b/docs/guide/src/reference/web-api.md
+index f0c51399..499ef00c 100644
+--- a/docs/guide/src/reference/web-api.md
++++ b/docs/guide/src/reference/web-api.md
+@@ -925,7 +925,8 @@ admitted — parity with the spawned CLI, which would otherwise refuse the run
+ after the web had already persisted it. Like every other admission gate it
+ fails closed: no ghost `queued` row and no orphan `runs/<uuid>/` directory
+ (see the fail-closed note below). The same gate rejects invalid `when`
+-conditions (E018 bare identifier, W030 malformed `regex_extract(...)`) with
++conditions (E018 bare identifier, W030 malformed `regex_extract(...)`, W048
++malformed `json_value(...)`) with
+ the `workflow has invalid when conditions — fix before running …` header;
+ a non-numeric `len(config.<key>)` comparison (W029) is lint-only and never
+ blocks admission.
+diff --git a/docs/guide/src/reference/workflow-format.md b/docs/guide/src/reference/workflow-format.md
+index cc7df639..de0f2deb 100644
+--- a/docs/guide/src/reference/workflow-format.md
++++ b/docs/guide/src/reference/workflow-format.md
+@@ -531,8 +531,8 @@ the documented validate → dry-run → run path catches it first.
+ 
+ The same plan-time gate (shared by `run`, `dry-run`, and web run admission)
+ also rejects invalid `when` conditions before the DAG is built: an
+-unrecognized bare identifier (E018) or a malformed `regex_extract(...)` call
+-(W030) fails under the header `workflow has invalid when conditions — fix
++unrecognized bare identifier (E018) or a malformed `regex_extract(...)` (W030)
++or `json_value(...)` (W048) call fails under the header `workflow has invalid when conditions — fix
+ before running: …`. The undefined-config header above is used whenever at
+ least one finding is an E005. W029 (a `len(config.<key>)` comparison against
+ a non-numeric threshold) is lint-only: the gate evaluates false and the rule
+@@ -843,7 +843,7 @@ memory = "32G"
+ | `resources` | Table | No | Full resource specification (threads, memory, gpu, disk, time_limit, partition, groups) |
+ | `environment` | Table | No | Environment specification |
+ | `transform` | Table | No | Unified scatter-gather operator (split → map → combine) |
+-| `when` | String | No | Conditional expression — skip rule when `false`. May call read-only runtime functions (`reads_count`, `wc_lines`, `file_size`, `file_exists`, `regex_extract`) that inspect files in the run workdir; see [Data-Dependent `when` Gates](#data-dependent-when-gates) |
++| `when` | String | No | Conditional expression — skip rule when `false`. May call read-only runtime functions (`reads_count`, `wc_lines`, `file_size`, `file_exists`, `regex_extract`, `json_value`) that inspect files in the run workdir; see [Data-Dependent `when` Gates](#data-dependent-when-gates) |
+ | `envvars` | Table | No | Dictionary of environment variables to inject |
+ | `params` | Table | No | User-defined parameters for shell templates |
+ | `pre_exec` | String | No | Command to run *before* the main shell command |
+@@ -2230,7 +2230,7 @@ dependent whose own `when` condition is decided false at plan time is exempt:
+ the gate is evaluated before blocked-dependency classification (matching
+ `dry-run`), so the rule skips with `condition evaluated to false` /
+ `skip-when-condition` and is neither blocked nor failed. A runtime-reader gate
+-that defers at plan time (`reads_count`/`wc_lines`/`file_size`/`regex_extract`
++that defers at plan time (`reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value`
+ over missing or pending files) is not decided false and stays subject to
+ blocked classification.
+ 
+@@ -2379,7 +2379,7 @@ intermediate was blocked. This precedence applies to required,
+ `required = false`, and optional dependents alike, and matches the local
+ executor, which evaluates `when` before optional-input and blocked handling
+ once the gate is decided. Runtime-reader conditions that defer at plan time
+-(`reads_count`/`wc_lines`/`file_size`/`regex_extract` over missing or pending
++(`reads_count`/`wc_lines`/`file_size`/`regex_extract`/`json_value` over missing or pending
+ files) are not decided false then: preview and local `run` still classify a
+ required dependent blocked when an optional upstream skipped, because blocked
+ classification precedes the executor's runtime gate. On the `run --profile`
+@@ -3669,6 +3669,7 @@ shell = "fastqc {input[0]} -o qc/"
+ | `file_exists("path")` | `file_exists("panel.bed")` | File existence test. Relative paths resolve against the **workflow root** (the workflow file's directory), not the process working directory, and every evaluation site (plan time, execution re-check, config-change analysis) resolves the same way. In per-instance predicates (`wildcard.<key>` / `{meta.<column>}`) it is evaluated at **plan time** — the instance set is fixed when the DAG is built, so files produced mid-run cannot gate instances. Dropping a per-instance rule because its `file_exists` target is missing (or a runtime reader sees only a stale pending output) emits warning `W047` naming the rule, `wildcard.*`/`{meta.*}` context, condition, expanded concrete missing path(s), and producer attribution — only positive, non-pending missing targets are offered for pre-creation (a missing target under `!` is already satisfied and omitted); pending outputs match concrete instantiated instance paths (not raw templates), and stale pending reads — including under `!` — warn with pending-output (non-pre-create) wording; runtime `output_pattern` consumers warn with runtime-phase wording, and `dry-run --json`/`run --json` expose `plan_warnings`. A non-wildcard rule-level `when` is not filtered at plan time and does not emit W047. Workarounds: pre-create only positive missing paths before planning, arrange inputs so they exist when the gate is evaluated, or express the gate with plan-time values (`{meta.*}`/`config.*`) or an execution-time `config` gate instead |
+ | `reads_count("path")` / `wc_lines("path")` / `file_size("path")` | `reads_count('trimmed/{sample}.fq.gz') > config.min_reads` | Data-dependent gates — count FASTQ records (4-line records, plain or `.gz`), text lines of the decompressed content (plain or `.gz`), or file bytes in the **run workdir** at execution time. See [Data-Dependent `when` Gates](#data-dependent-when-gates) |
+ | `regex_extract("path", "pattern", group?)` | `regex_extract('alignment/{sample}.flagstat', '(\\d+) \\+ \\d+ mapped', 1) > config.min_mapped_reads` | Data-dependent gate — parse a number out of a text report's first regex match. `group` defaults to 0 (the whole match — the pattern must then match a bare number); use group 1+ to extract a number embedded in surrounding text (samtools flagstat's mapped count, bcftools-stats record counts). The captured text must parse as an integer or a finite decimal (`92.7`, `1.5e-3`); missing file / no match / non-numeric capture fail closed at execution time. The captured number compares against the same numeric thresholds as `len(...)` — a number literal (bare or quoted), a numeric `config.<key>`, or a per-instance `wildcard.<key>` / `{meta.<column>}` value. Malformed calls (wrong arity, non-numeric group, uncompilable pattern) are flagged as W030 by `lint` and fail `run`/`dry-run` at plan time |
++| `json_value("path", "field")` | `json_value('qc/{sample}.json', 'summary/after_filtering/total_reads') > config.min_reads` | Data-dependent gate — one number of a JSON report. The field is a JSON Pointer without its leading slash: a slash between the levels, list items counted from 0. Missing file or field, broken JSON, and values that are no number fail closed at execution time. See [Data-Dependent `when` Gates](#data-dependent-when-gates). Malformed calls are flagged as W048 by `lint` and fail `run`/`dry-run` at plan time |
+ | `wildcard.<key> == "value"` | `wildcard.control != ""` | Per-instance wildcard comparison (`pair_id`, `experiment`, `control`, `tumor`, `normal`, `experiment_type`, `tumor_type`, `group`, `sample`, plus any `metadata` keys declared on `[[pairs]]` / `[[sample_groups]]`, `[[values]]` table names, and a rule's own `scatter.variable`) — pair/group/value instances are filtered per expansion combo at DAG build time (non-matching instances never enter the DAG, snakemake-style morphing); a rule's own `scatter.variable` is bound after that filtering, so non-matching scatter instances stay in the DAG and are reported `skip-when-condition` / skipped at plan and execution instead of being dropped at expansion (including rules that also fan out by pairs/groups/values). Runtime-reader paths resolve under the run workdir at plan and execution time, or defer when no workdir is known |
+ | `{meta.<column>} == "value"` | `{meta.endedness} == 'SE'` | Per-instance sample-metadata comparison (see [Sample Metadata](#sample-metadata-metadata_file)) — baked and evaluated per instance at plan time; instances whose gate evaluates false never enter the DAG. A missing row or column renders `''` in a comparison or `len(...)` operand (a closed gate) |
+ | `!<expr>` | `!config.skip` | Logical NOT |
+@@ -3676,7 +3677,7 @@ shell = "fastqc {input[0]} -o qc/"
+ | `<expr> \|\| <expr>` | `config.wgs \|\| config.wes` | Logical OR |
+ | `(<expr>)` | `(config.a && config.b) \|\| config.c` | Grouping |
+ 
+-Any other token — a bare identifier like `params_mode`, or an unknown function call — is a validation **error** (E018). E018 still flags bare identifiers, but the evaluator no longer treats an unrecognizable atom as true: an atom it cannot decode fails closed (the condition evaluates false, so the rule does not run), which is why a typo'd gate is caught at validate/lint time rather than silently running. Reference config keys as `config.<key>`, or use a quoted literal, a `{...}` placeholder, or one of the built-in functions. E018 and W030 fail `run` and `dry-run` at plan time (and web run admission) under the `workflow has invalid when conditions — fix before running: …` header, so a typo'd gate is caught before any rule is planned.
++Any other token — a bare identifier like `params_mode`, or an unknown function call — is a validation **error** (E018). E018 still flags bare identifiers, but the evaluator no longer treats an unrecognizable atom as true: an atom it cannot decode fails closed (the condition evaluates false, so the rule does not run), which is why a typo'd gate is caught at validate/lint time rather than silently running. Reference config keys as `config.<key>`, or use a quoted literal, a `{...}` placeholder, or one of the built-in functions. E018, W030, and W048 fail `run` and `dry-run` at plan time (and web run admission) under the `workflow has invalid when conditions — fix before running: …` header, so a typo'd gate is caught before any rule is planned.
+ 
+ The braced operand forms `{config.<key>}` and `{wildcard.<key>}` are accepted (issue #1717) as a comparison operand on either side (`{config.mode} == 'b'`, `'y' == {config.mode}`), inside `len(...)` (`len({config.samples}) > 0`), or as a whole truthiness term — alone, after `!`, in parentheses, or combined with `&&`/`||` (e.g. `{config.run_qc}`, `!{wildcard.feature}`); they are not flagged by E018. Comparison operands are decoded symmetrically on both sides: `{config.<key>}`, `config.<key>`, `{wildcard.<key>}`, `wildcard.<key>`, quoted literals, and bare numbers/`true`/`false` may appear on either side (`'y' == {config.mode}`, `true == {config.off}`, `2 == len(...)`), and a quoted `'{config.mode}'` is a string literal, as always. Config-vs-config and config/wildcard-vs-wildcard comparisons are supported (typed for config — booleans, numbers with int/float interop, and strings; numeric-first strings for wildcards), and a missing or unbound operand makes the comparison false for every operator, including `!=`. Numeric thresholds in `len(...)`, `regex_extract(...)`, and the runtime readers accept a number literal (whole or decimal, bare or quoted), a numeric `config.<key>` value, and a per-instance `wildcard.<key>` / `{meta.<column>}` value. An unrecognized atom, a malformed token, or a comparison against a non-numeric threshold (including `len(...)`, `regex_extract(...)`, and the runtime readers) fails closed (evaluates false — the rule does not run; a non-numeric `len(config.<key>)` threshold is also the lint warning W029); a condition that still contains an unexpanded `{...}` placeholder (e.g. a per-instance `{sample}` with no expansion context) is kept live (conservatively true). Whitespace inside the braces is tolerated. In a per-instance fan-out (`pairs`/`groups`/`values`), a braced or bare `wildcard.<key>` operand is baked per instance exactly like its bare form.
+ 
+@@ -3685,7 +3686,8 @@ Parentheses and operator text inside single- or double-quoted string arguments a
+ ### Data-Dependent `when` Gates
+ 
+ The runtime functions `reads_count(path)`, `wc_lines(path)`,
+-`file_size(path)`, and `regex_extract(path, pattern, group?)` let a `when`
++`file_size(path)`, `regex_extract(path, pattern, group?)`, and
++`json_value(path, field)` let a `when`
+ gate inspect files produced earlier in the same run —
+ e.g. skip a variant caller on samples whose trimmed FASTQ has too few
+ records:
+@@ -3770,6 +3772,20 @@ shell = "caller --input {input[0]} --output {output[0]}"
+   `{meta.<column>}` value — exactly like the counting functions; a decimal
+   threshold is used as written, never rounded. A non-numeric threshold fails
+   closed; for `len(config.<key>)` it is also flagged as W029.
++- **JSON fields** — `json_value(path, field)` reads one number of a JSON
++  report (plain or `.gz`, up to 16 MiB). The field names the way to the
++  value with a slash between the levels: `auc`,
++  `summary/after_filtering/total_reads`, `samples/0/depth` (list items count
++  from 0). It is a JSON Pointer (RFC 6901) without the leading slash, so a
++  slash in a name is written `~1` and a tilde `~0`; a dot needs no escape.
++  Wildcards expand in the path, not in the field. The value must be a number,
++  or a text that is one (`"92.7"`). Integers compare exactly; a number whose
++  size reaches 2^63 does not fit and is not rounded. Such a number, a boolean,
++  another text, `null`, a list, a table, a missing field, and broken JSON
++  (`NaN` is not JSON) all make the comparison false for every operator,
++  including `!=`. Prefer it over `regex_extract` for JSON: the first match of
++  a pattern depends on the order of the fields. Malformed calls are flagged
++  as W048.
+ - **Change tracking** — recorded verdicts participate in config-change
+   replay: changing a threshold referenced by such a gate (e.g.
+   `config.min_reads`) re-evaluates only the instances whose verdict
+diff --git a/tests/wildcard_when_runtime.rs b/tests/wildcard_when_runtime.rs
+index d4cfd8d8..52184719 100644
+--- a/tests/wildcard_when_runtime.rs
++++ b/tests/wildcard_when_runtime.rs
+@@ -1351,3 +1351,119 @@ shell = "echo ok > {{output[0]}}"
+     );
+     assert!(stderr.contains("'missing'"), "{stderr}");
+ }
++
++/// Issue #1882: `json_value` reads a report that an earlier rule of the same
++/// run writes. `dry-run` keeps the gated rule, `run` decides it per sample, and
++/// a changed threshold decides it again.
++#[test]
++fn json_value_gates_on_a_report_of_the_same_run() {
++    let dir = tempfile::tempdir().unwrap();
++    let write = |min_reads: u32| {
++        fs::write(
++            dir.path().join("wf.oxoflow"),
++            format!(
++                r#"[workflow]
++name = "json-gate"
++version = "1.0.0"
++
++[config]
++min_reads = {min_reads}
++
++[[sample_groups]]
++name = "grp"
++samples = ["low", "high"]
++
++[[rules]]
++name = "trim"
++input = ["raw/{{sample}}.json"]
++output = ["qc/{{sample}}.json"]
++shell = "cp {{input[0]}} {{output[0]}}"
++
++[[rules]]
++name = "call"
++input = ["qc/{{sample}}.json"]
++output = ["out/{{sample}}.txt"]
++when = "json_value('qc/{{sample}}.json', 'after/reads') > config.min_reads"
++shell = "cp {{input[0]}} {{output[0]}}"
++"#
++            ),
++        )
++        .unwrap();
++    };
++    fs::create_dir(dir.path().join("raw")).unwrap();
++    for (sample, reads) in [("low", 70), ("high", 90)] {
++        fs::write(
++            dir.path().join(format!("raw/{sample}.json")),
++            format!(r#"{{"before": {{"reads": 100}}, "after": {{"reads": {reads}}}}}"#),
++        )
++        .unwrap();
++    }
++    write(80);
++    let (_, plan) = run_json(dir.path(), &["dry-run", "--json", "wf.oxoflow"]);
++    let calls = |plan: &serde_json::Value| {
++        plan_names(plan)
++            .iter()
++            .filter(|name| name.starts_with("call"))
++            .count()
++    };
++    assert_eq!(calls(&plan), 2, "{plan}");
++
++    let (out, doc) = run_json(dir.path(), &["run", "--json", "wf.oxoflow"]);
++    assert!(out.status.success(), "{doc}");
++    assert!(dir.path().join("out/high.txt").exists());
++    assert!(
++        !dir.path().join("out/low.txt").exists(),
++        "70 reads are too few: {doc}"
++    );
++
++    write(60);
++    let (out, doc) = run_json(dir.path(), &["run", "--json", "wf.oxoflow"]);
++    assert!(out.status.success(), "{doc}");
++    assert!(
++        dir.path().join("out/low.txt").exists(),
++        "a lower threshold opens the gate: {doc}"
++    );
++}
++
++/// Issue #1882: a malformed `json_value` in a wildcard-scoped `when` fails
++/// fast, like a malformed `regex_extract`, instead of dropping the instance.
++#[test]
++fn malformed_json_value_in_wildcard_when_fails_fast() {
++    let dir = tempfile::tempdir().unwrap();
++    fs::write(
++        dir.path().join("wf.oxoflow"),
++        r#"[workflow]
++name = "malformed-json"
++version = "1.0.0"
++
++[[sample_groups]]
++name = "grp"
++samples = ["S1"]
++[sample_groups.metadata]
++input_type = "bam"
++
++[[rules]]
++name = "chk"
++input = []
++output = ["out/{sample}.txt"]
++when = "wildcard.input_type == 'bam' && json_value('f.json', '/n') > 0"
++shell = "echo ok > {output[0]}"
++"#,
++    )
++    .unwrap();
++    for command in ["dry-run", "run"] {
++        let out = oxo_flow_cmd()
++            .args([command, "--json", "wf.oxoflow"])
++            .current_dir(dir.path())
++            .output()
++            .unwrap();
++        let stderr = String::from_utf8_lossy(&out.stderr);
++        assert!(!out.status.success(), "{command}: {stderr}");
++        assert!(
++            stderr.contains("workflow has invalid when conditions — fix before running")
++                && stderr.contains("malformed json_value call"),
++            "{command}: {stderr}"
++        );
++    }
++    assert!(!dir.path().join("out/S1.txt").exists());
++}
+-- 
+2.56.1
+
